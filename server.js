@@ -1,0 +1,196 @@
+// Azure audit viewer. Local, read-only.
+//
+// Read-only by construction:
+//   - The only Azure call is the Resource Graph query endpoint (POST, but query-only).
+//   - Every KQL string is a constant in Q below. Browser input never enters KQL.
+//     The subscription id goes into the request's `subscriptions` scope field,
+//     resource group names are only used to filter rows in memory.
+//   - Subscription and resource groups must appear in lists fetched from Azure first.
+//   - The server only answers GET, only on 127.0.0.1.
+//
+// Auth: reuses your `az login` session. No app registration, no secrets on disk.
+//
+// Run:  node server.js   then open http://localhost:4173
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { exec } = require('child_process');
+const { NET_TYPES, runChecks } = require('./checks');
+
+const PORT = Number(process.env.PORT) || 4173;
+const TTL = 5 * 60 * 1000; // how long fetched data is reused
+const MAX_RGS = 6;
+
+const ARG_URL =
+  'https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01';
+
+const Q = {
+  subs: `resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name | order by name asc`,
+  rgs: `resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' | project name`,
+  rgCounts: `resources | summarize n = count() by resourceGroup`,
+  // Network resources with full properties: input for the checks.
+  net: `resources | where type in~ (${NET_TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, properties`,
+  // Every resource, light columns: input for the compare tab.
+  all: `resources | project id, name, type, resourceGroup, location, kind, sku, tags`,
+};
+
+// ---- token (cached in memory until 5 min before expiry) ----
+let token = null; // { value, expires }
+function getToken() {
+  if (token && token.expires - Date.now() > 5 * 60 * 1000) return Promise.resolve(token.value);
+  return new Promise((resolve, reject) => {
+    exec(
+      'az account get-access-token --resource https://management.azure.com/ -o json',
+      { windowsHide: true, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) return reject(new Error('az token failed. Run `az login`. ' + (stderr || err.message).trim()));
+        try {
+          const j = JSON.parse(stdout);
+          const expires = j.expires_on ? j.expires_on * 1000 : Date.parse(j.expiresOn);
+          token = { value: j.accessToken, expires: expires || Date.now() + 10 * 60 * 1000 };
+          resolve(token.value);
+        } catch (e) {
+          reject(new Error('Could not parse az token output: ' + e.message));
+        }
+      }
+    );
+  });
+}
+
+// ---- Resource Graph query (handles paging). subscriptions omitted = everything you can see. ----
+async function arg(query, subscriptions) {
+  const bearer = await getToken();
+  const rows = [];
+  let skipToken;
+  let retries = 0;
+  do {
+    const res = await fetch(ARG_URL, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        ...(subscriptions ? { subscriptions } : {}),
+        options: { resultFormat: 'objectArray', $top: 1000, ...(skipToken ? { $skipToken: skipToken } : {}) },
+      }),
+    });
+    const text = await res.text();
+    // Resource Graph throttles bursts (429). Wait as told, retry the same page, max 3 times.
+    if (res.status === 429 && retries++ < 3) {
+      const wait = Math.min(Number(res.headers.get('retry-after')) || 2, 10);
+      await new Promise((r) => setTimeout(r, wait * 1000));
+      skipToken = skipToken || null; // null keeps the loop alive on the first page
+      continue;
+    }
+    if (!res.ok) throw new Error(`Resource Graph ${res.status}: ${text.slice(0, 500)}`);
+    const j = JSON.parse(text);
+    rows.push(...j.data);
+    skipToken = j.$skipToken || undefined;
+  } while (skipToken !== undefined);
+  return rows;
+}
+
+// ---- cache: key -> { at, promise }. Concurrent callers share one fetch. ----
+const cache = new Map();
+function cached(key, fn, refresh) {
+  const hit = cache.get(key);
+  if (hit && !refresh && Date.now() - hit.at < TTL) return hit.promise;
+  const promise = fn();
+  cache.set(key, { at: Date.now(), promise });
+  promise.catch(() => cache.delete(key));
+  return promise;
+}
+
+const lower = (s) => String(s || '').toLowerCase();
+
+const listSubs = (refresh) => cached('subs', () => arg(Q.subs), refresh);
+
+const listRgs = (sub, refresh) =>
+  cached('rgs:' + sub, async () => {
+    const [rgs, counts] = await Promise.all([arg(Q.rgs, [sub]), arg(Q.rgCounts, [sub])]);
+    const byRg = Object.fromEntries(counts.map((c) => [lower(c.resourceGroup), c.n]));
+    return rgs.map((r) => ({ name: r.name, count: byRg[lower(r.name)] || 0 })).sort((a, b) => a.name.localeCompare(b.name));
+  }, refresh);
+
+const fetchSub = (sub, refresh) =>
+  cached('data:' + sub, async () => {
+    const [net, all] = await Promise.all([arg(Q.net, [sub]), arg(Q.all, [sub])]);
+    return { net, all, fetchedAt: new Date().toISOString() };
+  }, refresh);
+
+// Short column label per resource group: dev / stg / prod when the name says so, else the name.
+function makeEnvs(rgs) {
+  const guess = (rg) => {
+    const m = /(?:^|[-_])(dev|development|stg|stage|staging|prod|production|prd)(?:$|[-_])/i.exec(rg);
+    if (!m) return rg;
+    const t = lower(m[1]);
+    return t.startsWith('dev') ? 'dev' : t.startsWith('st') ? 'stg' : 'prod';
+  };
+  const keys = rgs.map(guess);
+  return rgs.map((rg, i) => ({ key: keys.indexOf(keys[i]) === keys.lastIndexOf(keys[i]) ? keys[i] : rg, rg }));
+}
+
+class BadRequest extends Error {}
+
+async function validSub(sub) {
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sub || '')) throw new BadRequest('sub must be a subscription id');
+  if (!(await listSubs()).some((s) => lower(s.subscriptionId) === lower(sub))) throw new BadRequest('unknown subscription');
+  return lower(sub);
+}
+
+async function audit(params) {
+  const t0 = Date.now();
+  const sub = await validSub(params.get('sub'));
+  const asked = (params.get('rgs') || '').split(',').filter(Boolean);
+  if (!asked.length || asked.length > MAX_RGS) throw new BadRequest(`pick 1 to ${MAX_RGS} resource groups`);
+  const known = new Map((await listRgs(sub)).map((r) => [lower(r.name), r.name]));
+  const rgs = [...new Set(asked.map((r) => {
+    if (!known.has(lower(r))) throw new BadRequest('unknown resource group: ' + r.slice(0, 90));
+    return known.get(lower(r));
+  }))];
+
+  const data = await fetchSub(sub, params.has('refresh'));
+  const envs = makeEnvs(rgs);
+  const wanted = new Set(rgs.map(lower));
+  return {
+    envs,
+    checks: runChecks(data.net, envs),
+    rows: data.all.filter((r) => wanted.has(lower(r.resourceGroup))),
+    fetchedAt: data.fetchedAt,
+    ms: Date.now() - t0,
+  };
+}
+
+const routes = {
+  '/api/subscriptions': (p) => listSubs(p.has('refresh')),
+  '/api/rgs': async (p) => listRgs(await validSub(p.get('sub')), p.has('refresh')),
+  '/api/audit': audit,
+};
+
+const server = http.createServer(async (req, res) => {
+  // Local only: block other hosts (DNS rebinding) and anything that is not GET.
+  const host = (req.headers.host || '').split(':')[0];
+  if (host !== 'localhost' && host !== '127.0.0.1') return res.writeHead(403).end('forbidden');
+  if (req.method !== 'GET') return res.writeHead(405).end('GET only');
+
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname === '/') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    return fs.createReadStream(path.join(__dirname, 'index.html')).pipe(res);
+  }
+  const route = routes[url.pathname];
+  if (!route) return res.writeHead(404).end('not found');
+  try {
+    const body = await route(url.searchParams);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  } catch (e) {
+    res.writeHead(e instanceof BadRequest ? 400 : 500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: e.message }));
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`listening http://localhost:${PORT}`);
+  listSubs().catch((e) => console.error(e.message)); // warm token + subscription list
+});
