@@ -40,9 +40,11 @@
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:auto; }
   .panel h2 { font-size:13px; margin:0; padding:10px 12px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
   .panel h2 .right { margin-left:auto; } .panel h2 input { width:220px; max-width:50%; }
+  /* Long tables scroll inside their own box, so the sticky header row stays in view. */
+  #aRows, #sRows { max-height:calc(100vh - 60px); overflow:auto; }
   table { border-collapse:collapse; width:100%; }
   th, td { padding:6px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
-  th { color:var(--muted); font-weight:600; position:sticky; top:0; background:var(--panel); }
+  th { color:var(--muted); font-weight:600; position:sticky; top:0; z-index:1; background:var(--panel); box-shadow:0 1px 0 var(--line); }
   td.n { text-align:right; font-variant-numeric:tabular-nums; }
   tr.click, td.cell { cursor:pointer; } tr.click:hover td, td.cell:hover { background:var(--bg); }
   tr.sel td { background:var(--bg); font-weight:600; }
@@ -78,6 +80,7 @@
 <div id="err"></div>
 <nav>
   <button data-tab="audit" class="on">Audit</button>
+  <button data-tab="suspect">Suspected</button>
   <button data-tab="compare">Compare</button>
 </nav>
 
@@ -86,6 +89,16 @@
   <div class="panel">
     <h2><span id="aTitle">Audit questions</span><span class="right"><button id="csv" disabled>Export CSV</button></span></h2>
     <div id="aRows"><p class="muted" style="padding:12px">No audit run yet.</p></div>
+  </div>
+</main>
+
+<main id="suspect" hidden>
+  <div class="tiles" id="sTiles"></div>
+  <div class="panel">
+    <h2><span id="sTitle">Suspected resources</span>
+      <label class="muted"><input type="checkbox" id="sSel" style="width:auto"> selected resource groups only</label>
+      <span class="right"><button id="sCsv" disabled>Export CSV</button></span></h2>
+    <div id="sRows"><p class="muted" style="padding:12px">No audit run yet.</p></div>
   </div>
 </main>
 
@@ -157,7 +170,7 @@ async function run(refresh) {
     $('meta').textContent = `data from ${new Date(data.fetchedAt).toLocaleTimeString()} · ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
     buildCompare(data);
-    renderAudit(); renderCompare();
+    renderAudit(); renderSuspects(); renderCompare();
   } catch (e) { fail(e); }
 }
 
@@ -168,7 +181,7 @@ $('refresh').onclick = () => run(true);
 document.querySelector('nav').onclick = e => {
   const b = e.target.closest('[data-tab]'); if (!b) return;
   for (const x of document.querySelectorAll('nav button')) x.classList.toggle('on', x === b);
-  $('audit').hidden = b.dataset.tab !== 'audit'; $('compare').hidden = b.dataset.tab !== 'compare';
+  for (const t of ['audit', 'suspect', 'compare']) $(t).hidden = b.dataset.tab !== t;
 };
 
 // ---------- audit tab ----------
@@ -216,19 +229,66 @@ $('aRows').onclick = e => {
   aState.open.has(c.dataset.k) ? aState.open.delete(c.dataset.k) : aState.open.add(c.dataset.k); renderAudit();
 };
 
-// CSV in the audit sheet's column order, plus Status and Evidence.
+// CSV in the audit sheet's column order, then one resource per row.
+// Every cell is a single line, so Excel rows stay one line high and can be filtered.
+// A question with no resources still gets one row per environment.
+// Flagged = yes when that resource is what breaks the rule.
 $('csv').onclick = () => {
-  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Status', 'Audit Answers', 'Evidence', 'Resource Links'].map(q).join(',')];
+  const q = csvQ;
+  const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Status', 'Audit Answers', 'Resource', 'Flagged', 'Detail', 'Resource Link'].map(q).join(',')];
   for (const c of data.checks) for (const env of data.envs) {
     const r = c.results[env.key];
-    lines.push([c.parameter, c.category, c.resource, c.question, env.key + ' (' + env.rg + ')', r.status, r.answer,
-      r.items.map(i => (i.bad ? '! ' : '') + i.name + ': ' + i.detail).join('\n'),
-      r.items.map(i => portal(i.id)).join('\n')].map(q).join(','));
+    const head = [c.parameter, c.category, c.resource, c.question, env.key + ' (' + env.rg + ')', r.status, r.answer];
+    for (const i of r.items.length ? r.items : [null])
+      lines.push([...head, ...(i ? [i.name, i.bad ? 'yes' : 'no', i.detail, portal(i.id)] : ['', '', '', ''])].map(q).join(','));
   }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type:'text/csv' }));
   a.download = 'azure-audit-' + new Date().toISOString().slice(0, 10) + '.csv';
+  a.click(); URL.revokeObjectURL(a.href);
+};
+
+// ---------- suspected tab ----------
+// Resources that look orphaned, for the whole subscription (rules live in suspects.js).
+// "Suspected" = nothing attached or switched off. Attached-but-idle is not detected.
+const sState = { f:'all', sel:false };
+const BILLS = { yes:['bad', 'bills'], maybe:['warn', 'may bill'], no:['info', 'free'] };
+const csvQ = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+
+function suspectRows() {
+  const wanted = new Set(data.envs.map(e => e.rg.toLowerCase()));
+  return data.suspects.filter(s => !sState.sel || wanted.has(String(s.resourceGroup).toLowerCase()));
+}
+
+function renderSuspects() {
+  if (!data) return;
+  const rows = suspectRows();
+  const rules = [...new Map(rows.map(s => [s.rule, s.title]))];
+  if (sState.f !== 'all' && sState.f !== 'bills' && !rules.some(([id]) => id === sState.f)) sState.f = 'all';
+  const tile = (id, count, label, cls = '') =>
+    `<button class="tile ${cls} ${sState.f === id ? 'on' : ''}" data-f="${esc(id)}"><b>${count}</b><span>${esc(label)}</span></button>`;
+  $('sTiles').innerHTML = tile('all', rows.length, 'All suspected') +
+    tile('bills', rows.filter(s => s.bills === 'yes').length, 'Billing now', 'bad') +
+    rules.map(([id, title]) => tile(id, rows.filter(s => s.rule === id).length, title)).join('');
+
+  const vis = rows.filter(s => sState.f === 'all' || (sState.f === 'bills' ? s.bills === 'yes' : s.rule === sState.f));
+  $('sTitle').textContent = `Suspected resources (${vis.length})`;
+  $('sRows').innerHTML = !vis.length ? '<p class="muted" style="padding:12px">Nothing suspected.</p>' :
+    '<table><tr><th>resource</th><th>resource group</th><th>why suspected</th><th>cost</th></tr>' +
+    vis.map(s => `<tr><td>${s.id ? `<a href="${esc(portal(s.id))}" target="_blank" rel="noopener">${esc(s.name)}</a>` : esc(s.name)}<div class="type">${esc(shortType(s.type))}</div></td>
+      <td>${esc(s.resourceGroup)}</td><td>${esc(s.title)}<div class="muted">${esc(s.detail)}</div></td>
+      <td><span class="badge ${BILLS[s.bills][0]}">${BILLS[s.bills][1]}</span></td></tr>`).join('') + '</table>';
+  $('sCsv').disabled = !rows.length;
+}
+
+$('sTiles').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { sState.f = b.dataset.f; renderSuspects(); } };
+$('sSel').onchange = e => { sState.sel = e.target.checked; renderSuspects(); };
+$('sCsv').onclick = () => {
+  const lines = [['Resource', 'Type', 'Resource Group', 'Why Suspected', 'Detail', 'Bills', 'Resource Link'].map(csvQ).join(',')];
+  for (const s of suspectRows()) lines.push([s.name, s.type, s.resourceGroup, s.title, s.detail, s.bills, s.id ? portal(s.id) : ''].map(csvQ).join(','));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type:'text/csv' }));
+  a.download = 'azure-suspected-' + new Date().toISOString().slice(0, 10) + '.csv';
   a.click(); URL.revokeObjectURL(a.href);
 };
 

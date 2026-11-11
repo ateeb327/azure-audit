@@ -638,4 +638,48 @@ function runChecks(rows, envs) {
   });
 }
 
-module.exports = { TYPES, runChecks };
+// ---------- Defender for Cloud findings (sheet block "Internal Scan - Open Points") ----------
+// findings: one row per Defender assessment of one resource, whole subscription:
+//   { resourceGroup, key, title, severity, status, since, resourceId, resourceName }
+// Output: one audit row per recommendation that is unhealthy in at least one selected environment.
+//   fail - at least one unhealthy resource in that environment
+//   pass - resources assessed, all healthy
+//   na   - Defender assessed nothing there (no such resource, or not applicable)
+// Subscription-level findings have no resource group, so they do not appear here.
+const SEVERITY = ['High', 'Medium', 'Low'];
+
+function defenderRows(findings, envs) {
+  const meta = { parameter: 'Security', category: 'Internal scan' };
+  if (findings.error) {
+    return [{ id: 'defender', ...meta, resource: 'Defender', question: 'Defender for Cloud findings',
+      results: Object.fromEntries(envs.map((e) => [e.key, res('error', 'Could not read Defender findings: ' + findings.error)])) }];
+  }
+  const envOfRg = new Map(envs.map((e) => [lower(e.rg), e.key]));
+  const recs = new Map(); // key -> { title, severity, by: { env: { bad: [], healthy: 0 } } }
+  for (const f of findings) {
+    const env = envOfRg.get(lower(f.resourceGroup));
+    if (!env) continue;
+    if (!recs.has(f.key)) recs.set(f.key, { title: f.title, severity: f.severity, by: {} });
+    const cell = (recs.get(f.key).by[env] ||= { bad: [], healthy: 0 });
+    if (f.status === 'Unhealthy') cell.bad.push(f);
+    else if (f.status === 'Healthy') cell.healthy++;
+  }
+  const rank = (s) => (SEVERITY.indexOf(s) + 1 || SEVERITY.length + 1);
+  return [...recs.entries()]
+    .filter(([, r]) => Object.values(r.by).some((c) => c.bad.length))
+    .sort((a, b) => rank(a[1].severity) - rank(b[1].severity) || a[1].title.localeCompare(b[1].title))
+    .map(([key, r]) => {
+      const results = {};
+      for (const e of envs) {
+        const c = r.by[e.key];
+        results[e.key] = !c || (!c.bad.length && !c.healthy) ? res('na', 'Nothing assessed.')
+          : !c.bad.length ? res('pass', `${n(c.healthy, 'resource')} healthy.`)
+          : res('fail', `${n(c.bad.length, 'resource')} unhealthy${c.healthy ? `, ${c.healthy} healthy` : ''}.`,
+              c.bad.map((f) => ({ name: f.resourceName || last(f.resourceId), id: f.resourceId, bad: true,
+                detail: `unhealthy since ${String(f.since || '').slice(0, 10) || 'unknown date'}` })));
+      }
+      return { id: 'defender-' + key, ...meta, resource: `Defender · ${r.severity || 'Unknown'} severity`, question: r.title, results };
+    });
+}
+
+module.exports = { TYPES, runChecks, defenderRows };

@@ -16,11 +16,12 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
-const { TYPES, runChecks } = require('./checks');
+const { TYPES, runChecks, defenderRows } = require('./checks');
+const { SUSPECT_TYPES, findSuspects } = require('./suspects');
 
 const PORT = Number(process.env.PORT) || 4173;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
-const MAX_RGS = 6;
+const MAX_RGS = 20; // one table column per resource group; more than this is unreadable
 
 const ARG_URL =
   'https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01';
@@ -31,6 +32,10 @@ const Q = {
   rgCounts: `resources | summarize n = count() by resourceGroup`,
   // Resources the checks need, with full properties. The type list lives in checks.js.
   net: `resources | where type in~ (${TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, identity, properties`,
+  // Extra types for the "suspected" tab. The type list lives in suspects.js.
+  extra: `resources | where type in~ (${SUSPECT_TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, managedBy, properties`,
+  // Defender for Cloud: one row per assessed resource per recommendation.
+  defender: `securityresources | where type =~ 'microsoft.security/assessments' | project resourceGroup, key = name, title = tostring(properties.displayName), severity = tostring(properties.metadata.severity), status = tostring(properties.status.code), since = tostring(properties.status.statusChangeDate), resourceId = tostring(properties.resourceDetails.Id), resourceName = tostring(properties.resourceDetails.ResourceName)`,
   // Every resource, light columns: input for the compare tab.
   all: `resources | project id, name, type, resourceGroup, location, kind, sku, tags`,
 };
@@ -114,8 +119,12 @@ const listRgs = (sub, refresh) =>
 
 const fetchSub = (sub, refresh) =>
   cached('data:' + sub, async () => {
-    const [net, all] = await Promise.all([arg(Q.net, [sub]), arg(Q.all, [sub])]);
-    return { net, all, fetchedAt: new Date().toISOString() };
+    // Defender needs its own read permission. If it fails, the rest of the audit still runs.
+    const [net, all, extra, defender] = await Promise.all([
+      arg(Q.net, [sub]), arg(Q.all, [sub]), arg(Q.extra, [sub]),
+      arg(Q.defender, [sub]).catch((e) => ({ error: e.message })),
+    ]);
+    return { net, all, extra, defender, fetchedAt: new Date().toISOString() };
   }, refresh);
 
 // Short column label per resource group: dev / stg / prod when the name says so, else the name.
@@ -154,7 +163,8 @@ async function audit(params) {
   const wanted = new Set(rgs.map(lower));
   return {
     envs,
-    checks: runChecks(data.net, envs),
+    checks: [...runChecks(data.net, envs), ...defenderRows(data.defender, envs)],
+    suspects: findSuspects([...data.net, ...data.extra]), // whole subscription
     rows: data.all.filter((r) => wanted.has(lower(r.resourceGroup))),
     fetchedAt: data.fetchedAt,
     ms: Date.now() - t0,
