@@ -171,6 +171,11 @@ async function init() {
 // A resource group "looks like an environment" when dev / stg / prd (or a long form)
 // is a whole word in its name: knorrb-rg-dev yes, device-rg no.
 const ENV_WORD = /(?:^|[-_])(dev|development|stg|stage|staging|prd|prod|production)(?:$|[-_])/i;
+// Groups Azure creates itself: ME_ (Container Apps environment), MC_ (AKS nodes).
+// Their names copy the parent's name, so they can contain "prod" by accident.
+// Auto-select skips them. They can still be ticked by hand.
+const AZURE_MANAGED = /^(ME|MC)_/i;
+const autoPick = name => ENV_WORD.test(name) && !AZURE_MANAGED.test(name);
 
 // Loads the groups of the chosen subscription, picks a selection, runs the audit.
 //   - selection saved for this subscription before: reuse it
@@ -186,7 +191,7 @@ async function loadRgs() {
     const old = read('audit.sel'); // format before per-subscription saving
     const saved = read('audit.rgs.' + sub) || (old && old.sub === sub ? old.rgs : null);
     const names = rgList.map(r => r.name);
-    picked = new Set((Array.isArray(saved) ? names.filter(n => saved.includes(n)) : names.filter(n => ENV_WORD.test(n))).slice(0, MAX_PICK));
+    picked = new Set((Array.isArray(saved) ? names.filter(n => saved.includes(n)) : names.filter(autoPick)).slice(0, MAX_PICK));
     renderPick();
     if (picked.size) run(false);
   } catch (e) { fail(e); }
