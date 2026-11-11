@@ -593,6 +593,20 @@ const CHECKS = [
   },
 ];
 
+// How bad a failed check is. Used by the Overview tab to rank and colour findings.
+// This is a judgment call, not an Azure fact: change it here if your audit standard says otherwise.
+//   High   - data or a machine is reachable or readable by someone who should not get there
+//   Medium - a safety net is missing (identity, logging, policy), not directly exploitable
+//   Low    - clutter or hygiene
+// Checks not listed only report facts and get 'None'.
+const CHECK_SEVERITY = {
+  High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall'],
+  Medium: ['storage-identity', 'storage-pe', 'ca-identity', 'kv-rbac', 'nsg-scope', 'nsg-flow-logs', 'pe-network-policies',
+    'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints'],
+  Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet'],
+};
+const severityOf = (id) => Object.keys(CHECK_SEVERITY).find((s) => CHECK_SEVERITY[s].includes(id)) || 'None';
+
 // rows: network resources of the whole subscription. envs: [{ key, rg }].
 function runChecks(rows, envs) {
   const ofType = (t) => rows.filter((r) => lower(r.type) === t);
@@ -634,7 +648,7 @@ function runChecks(rows, envs) {
       try { results[env.key] = run(ctx[env.key]); }
       catch (e) { results[env.key] = res('error', 'Check crashed: ' + e.message); }
     }
-    return { ...meta, results };
+    return { ...meta, severity: severityOf(meta.id), results };
   });
 }
 
@@ -678,7 +692,8 @@ function defenderRows(findings, envs) {
               c.bad.map((f) => ({ name: f.resourceName || last(f.resourceId), id: f.resourceId, bad: true,
                 detail: `unhealthy since ${String(f.since || '').slice(0, 10) || 'unknown date'}` })));
       }
-      return { id: 'defender-' + key, ...meta, resource: `Defender · ${r.severity || 'Unknown'} severity`, question: r.title, results };
+      return { id: 'defender-' + key, ...meta, resource: `Defender · ${r.severity || 'Unknown'} severity`, question: r.title,
+        severity: SEVERITY.includes(r.severity) ? r.severity : 'Unknown', results }; // Defender's own rating
     });
 }
 

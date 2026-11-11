@@ -57,6 +57,20 @@
   .badge.review, .badge.warn { color:var(--warn); background:var(--warn-bg); }
   .badge.pass, .badge.ok { color:var(--ok); background:var(--ok-bg); }
   .badge.info, .badge.na { color:var(--muted); background:var(--bg); }
+  .badge.High { color:var(--bad); background:var(--bad-bg); }
+  .badge.Medium { color:var(--warn); background:var(--warn-bg); }
+  .badge.Low, .badge.Unknown { color:var(--muted); background:var(--bg); }
+  #overview { grid-template-columns:1fr 1fr; align-items:start; }
+  #overview .wide { grid-column:1/-1; }
+  @media (max-width:900px) { #overview { grid-template-columns:1fr; } }
+  .bars { padding:12px; display:grid; gap:8px; }
+  .bar-row { display:grid; grid-template-columns:minmax(80px,200px) 1fr minmax(110px,auto); gap:10px; align-items:center; }
+  .bar { display:flex; height:16px; border-radius:4px; overflow:hidden; background:var(--bg); }
+  .bar i, .legend i { display:block; height:100%; }
+  .sev-High { background:var(--bad); } .sev-Medium { background:var(--warn); } .sev-Low { background:var(--accent); }
+  .sev-Unknown { background:var(--muted); } .sev-review { background:var(--muted); opacity:.35; }
+  .legend { display:flex; flex-wrap:wrap; gap:12px; padding:0 12px 12px; color:var(--muted); }
+  .legend span { display:flex; gap:5px; align-items:center; } .legend i { width:10px; height:10px; border-radius:2px; }
   .type, .muted { color:var(--muted); }
   .detail td { background:var(--bg); }
   .detail .grid { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); }
@@ -79,12 +93,20 @@
 <div id="pick"><span class="hint">Pick a subscription, then the resource groups to audit (one per environment).</span></div>
 <div id="err"></div>
 <nav>
-  <button data-tab="audit" class="on">Audit</button>
+  <button data-tab="overview" class="on">Overview</button>
+  <button data-tab="audit">Audit</button>
   <button data-tab="suspect">Suspected</button>
   <button data-tab="compare">Compare</button>
 </nav>
 
-<main id="audit">
+<main id="overview">
+  <div class="tiles wide" id="oTiles"></div>
+  <div class="panel"><h2>Failed checks per environment</h2><div id="oEnv"><p class="muted" style="padding:12px">No audit run yet.</p></div></div>
+  <div class="panel"><h2>Failed checks per category</h2><div id="oCat"></div></div>
+  <div class="panel wide"><h2>Fix first <span class="muted">— click a row to open it in Audit</span></h2><div id="oTop"></div></div>
+</main>
+
+<main id="audit" hidden>
   <div class="tiles" id="aTiles"></div>
   <div class="panel">
     <h2><span id="aTitle">Audit questions</span><span class="right"><button id="csv" disabled>Export CSV</button></span></h2>
@@ -125,6 +147,7 @@ function fail(e) { $('meta').textContent = 'failed'; $('err').innerHTML = `<div 
 
 // ---------- selection ----------
 let rgList = [], picked = new Set(), data = null;
+const MAX_PICK = 20; // same as MAX_RGS in server.js
 
 async function init() {
   try {
@@ -155,7 +178,8 @@ async function loadRgs(preselect = []) {
 function renderPick() {
   $('pick').innerHTML = !rgList.length
     ? '<span class="hint">Pick a subscription, then the resource groups to audit (one per environment).</span>'
-    : '<span class="hint">Resource groups:</span>' + rgList.map(r =>
+    : `<span class="hint">Resource groups:</span><button data-act="all">Select all</button><button data-act="none">Deselect all</button>` +
+      (rgList.length > MAX_PICK ? `<span class="hint">Select all takes the first ${MAX_PICK} (limit).</span>` : '') + rgList.map(r =>
         `<label class="rg ${picked.has(r.name) ? 'on' : ''}"><input type="checkbox" value="${esc(r.name)}" ${picked.has(r.name) ? 'checked' : ''}>${esc(r.name)} <small>${r.count}</small></label>`).join('');
   $('run').disabled = $('refresh').disabled = !picked.size;
 }
@@ -170,18 +194,96 @@ async function run(refresh) {
     $('meta').textContent = `data from ${new Date(data.fetchedAt).toLocaleTimeString()} · ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
     buildCompare(data);
-    renderAudit(); renderSuspects(); renderCompare();
+    renderOverview(); renderAudit(); renderSuspects(); renderCompare();
   } catch (e) { fail(e); }
 }
 
 $('sub').onchange = () => loadRgs();
 $('pick').onchange = e => { e.target.checked ? picked.add(e.target.value) : picked.delete(e.target.value); renderPick(); };
+$('pick').onclick = e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  picked = new Set(b.dataset.act === 'all' ? rgList.slice(0, MAX_PICK).map(r => r.name) : []);
+  renderPick();
+};
 $('run').onclick = () => run(false);
 $('refresh').onclick = () => run(true);
-document.querySelector('nav').onclick = e => {
-  const b = e.target.closest('[data-tab]'); if (!b) return;
-  for (const x of document.querySelectorAll('nav button')) x.classList.toggle('on', x === b);
-  for (const t of ['audit', 'suspect', 'compare']) $(t).hidden = b.dataset.tab !== t;
+function showTab(tab) {
+  for (const x of document.querySelectorAll('nav button')) x.classList.toggle('on', x.dataset.tab === tab);
+  for (const t of ['overview', 'audit', 'suspect', 'compare']) $(t).hidden = t !== tab;
+}
+document.querySelector('nav').onclick = e => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); };
+
+// ---------- overview tab ----------
+// Charts built from the same audit result as the Audit tab. No extra Azure calls.
+// A bar counts cells: one check failing in one environment = 1.
+// Colour = severity of the check (set in checks.js; Defender rows use Defender's own rating).
+// Grey = "needs review": the app listed facts, a human must judge.
+const SEVS = ['High', 'Medium', 'Low', 'Unknown'];
+const sevRank = s => (SEVS.indexOf(s) + 1) || SEVS.length + 1;
+
+function renderOverview() {
+  if (!data) return;
+  const envs = data.envs.map(e => e.key);
+  const blank = () => ({ High:0, Medium:0, Low:0, Unknown:0, review:0 });
+  const byEnv = new Map(envs.map(e => [e, blank()])), byCat = new Map();
+  for (const c of data.checks) {
+    const sev = SEVS.includes(c.severity) ? c.severity : 'Unknown';
+    if (!byCat.has(c.category)) byCat.set(c.category, blank());
+    for (const e of envs) {
+      const s = c.results[e].status;
+      const k = s === 'fail' ? sev : s === 'review' ? 'review' : null;
+      if (k) { byEnv.get(e)[k]++; byCat.get(c.category)[k]++; }
+    }
+  }
+  const fails = t => t.High + t.Medium + t.Low + t.Unknown;
+  const sum = (m, f) => [...m.values()].reduce((a, t) => a + f(t), 0);
+  const tile = (go, count, label, cls = '') => `<button class="tile ${cls}" data-go="${go}"><b>${count}</b><span>${label}</span></button>`;
+  $('oTiles').innerHTML =
+    tile('audit:fail', sum(byEnv, fails), 'Failed checks', 'bad') +
+    tile('audit:fail', sum(byEnv, t => t.High), 'High severity fails', 'bad') +
+    tile('audit:review', sum(byEnv, t => t.review), 'Need review', 'warn') +
+    tile('suspect', data.suspects.length, 'Suspected resources') +
+    tile('suspect', data.suspects.filter(s => s.bills === 'yes').length, 'Suspected, billing now', 'bad');
+
+  const chart = (m, sort) => {
+    const rows = [...m].filter(([, t]) => fails(t) + t.review > 0);
+    if (sort) rows.sort((a, b) => fails(b[1]) - fails(a[1]) || b[1].review - a[1].review);
+    const max = Math.max(1, ...rows.map(([, t]) => fails(t) + t.review));
+    return !rows.length ? '<p class="muted" style="padding:12px">Nothing failed.</p>' :
+      `<div class="bars">${rows.map(([label, t]) => `<div class="bar-row"><span title="${esc(label)}">${esc(label)}</span>
+        <div class="bar">${[...SEVS, 'review'].map(k => t[k] ? `<i class="sev-${k}" style="width:${t[k] / max * 100}%" title="${k}: ${t[k]}"></i>` : '').join('')}</div>
+        <span class="muted">${fails(t)} fail · ${t.review} review</span></div>`).join('')}</div>
+      <div class="legend">${[...SEVS, 'review'].map(k => `<span><i class="sev-${k}"></i>${k === 'review' ? 'needs review' : k}</span>`).join('')}</div>`;
+  };
+  $('oEnv').innerHTML = chart(byEnv, false);
+  $('oCat').innerHTML = chart(byCat, true);
+
+  // Fix first: severity, then how many environments fail, then how many resources are flagged.
+  const top = data.checks.map(c => {
+    const bad = envs.filter(e => c.results[e].status === 'fail');
+    return { c, bad, flagged: bad.reduce((a, e) => a + c.results[e].items.filter(i => i.bad).length, 0) };
+  }).filter(x => x.bad.length)
+    .sort((a, b) => sevRank(a.c.severity) - sevRank(b.c.severity) || b.bad.length - a.bad.length || b.flagged - a.flagged)
+    .slice(0, 10);
+  $('oTop').innerHTML = !top.length ? '<p class="muted" style="padding:12px">Nothing failed.</p>' :
+    '<table><tr><th>severity</th><th>finding</th><th>category</th><th>fails in</th><th>resources</th></tr>' +
+    top.map(x => `<tr class="click" data-c="${esc(x.c.id)}"><td><span class="badge ${esc(x.c.severity)}">${esc(x.c.severity)}</span></td>
+      <td>${esc(x.c.question)}</td><td class="muted">${esc(x.c.category)}</td><td>${esc(x.bad.join(', '))}</td><td class="n">${x.flagged}</td></tr>`).join('') + '</table>';
+}
+
+$('oTiles').onclick = e => {
+  const b = e.target.closest('[data-go]'); if (!b) return;
+  const [tab, status] = b.dataset.go.split(':');
+  if (status) { aState.status = status; renderAudit(); }
+  showTab(tab);
+};
+$('oTop').onclick = e => {
+  const r = e.target.closest('[data-c]'); if (!r) return;
+  const c = data.checks.find(x => x.id === r.dataset.c);
+  aState.status = 'all';
+  for (const env of data.envs) if (c.results[env.key].status === 'fail') aState.open.add(c.id + '|' + env.key);
+  renderAudit(); showTab('audit');
+  [...document.querySelectorAll('#aRows tr[data-c]')].find(t => t.dataset.c === c.id)?.scrollIntoView({ block:'center' });
 };
 
 // ---------- audit tab ----------
@@ -206,7 +308,8 @@ function renderAudit() {
   for (const c of shown) {
     const g = c.category + ' · ' + c.resource; // sheet columns B and C
     if (g !== group) { group = g; html += `<tr class="group"><td colspan="${envs.length + 1}">${esc(group)}</td></tr>`; }
-    html += `<tr><td>${esc(c.question)}</td>${envs.map(e => {
+    const sev = c.severity && c.severity !== 'None' ? `<span class="badge ${esc(c.severity)}">${esc(c.severity)}</span>` : '';
+    html += `<tr data-c="${esc(c.id)}"><td>${sev}${esc(c.question)}</td>${envs.map(e => {
       const r = c.results[e], key = c.id + '|' + e;
       return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status}</span>${esc(r.answer)}</td>`;
     }).join('')}</tr>`;
@@ -235,10 +338,10 @@ $('aRows').onclick = e => {
 // Flagged = yes when that resource is what breaks the rule.
 $('csv').onclick = () => {
   const q = csvQ;
-  const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Status', 'Audit Answers', 'Resource', 'Flagged', 'Detail', 'Resource Link'].map(q).join(',')];
+  const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Severity', 'Status', 'Audit Answers', 'Resource', 'Flagged', 'Detail', 'Resource Link'].map(q).join(',')];
   for (const c of data.checks) for (const env of data.envs) {
     const r = c.results[env.key];
-    const head = [c.parameter, c.category, c.resource, c.question, env.key + ' (' + env.rg + ')', r.status, r.answer];
+    const head = [c.parameter, c.category, c.resource, c.question, env.key + ' (' + env.rg + ')', c.severity, r.status, r.answer];
     for (const i of r.items.length ? r.items : [null])
       lines.push([...head, ...(i ? [i.name, i.bad ? 'yes' : 'no', i.detail, portal(i.id)] : ['', '', '', ''])].map(q).join(','));
   }
