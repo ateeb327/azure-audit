@@ -221,7 +221,7 @@ async function run(refresh) {
     data = await api(`/api/audit?sub=${encodeURIComponent(sub)}&rgs=${rgs.map(encodeURIComponent).join(',')}${refresh ? '&refresh=1' : ''}`);
     $('meta').textContent = `data from ${new Date(data.fetchedAt).toLocaleTimeString()} · ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
-    cost = null; costErr = '';
+    cost = null; costErr = ''; usage = null; usageErr = '';
     buildCompare(data);
     renderOverview(); renderAudit(); renderSuspects(); renderCompare();
     loadCost(sub, refresh); // slow (3-5 s), so not awaited: the audit shows first, cost fills in after
@@ -273,8 +273,10 @@ function renderOverview() {
     tile('audit:fail', sum(byEnv, fails), 'Failed checks', 'bad') +
     tile('audit:fail', sum(byEnv, t => t.High), 'High severity fails', 'bad') +
     tile('audit:review', sum(byEnv, t => t.review), 'Need review', 'warn') +
-    tile('suspect', data.suspects.length, 'Suspected resources') +
-    tile('suspect', data.suspects.filter(s => s.bills === 'yes').length, 'Suspected, billing now', 'bad') +
+    tile('suspect', allSuspects().length, 'Suspected resources') +
+    tile('suspect', usage ? money(usage.items.filter(i => i.state === 'idle' || i.state === 'low').reduce((a, i) => a + i.cost, 0)) : usageErr ? 'n/a' : '…',
+      'Idle or low-use, cost 30 days', 'bad') +
+    tile('suspect', allSuspects().filter(s => s.bills === 'yes').length, 'Suspected, billing now', 'bad') +
     `<div class="tile" style="cursor:default"><b>${cost ? money(selectedCost()) : costErr ? 'n/a' : '…'}</b><span>Cost of selected groups, 30 days</span></div>`;
 
   const chart = (m, sort) => {
@@ -333,8 +335,37 @@ async function loadCost(sub, refresh) {
     const c = await api(`/api/cost?sub=${encodeURIComponent(sub)}${refresh ? '&refresh=1' : ''}`);
     if ($('sub').value !== sub) return; // user switched subscription meanwhile
     cost = c;
+    loadUsage(sub, refresh); // needs the cost data on the server, so it starts after it
   } catch (e) { costErr = e.message; }
   renderOverview(); renderCost(); renderSuspects();
+}
+
+// ---------- usage: attached but idle ----------
+// From /api/usage: for every resource that cost real money, was it used in the last 30 days?
+// Rules and thresholds live in usage.js. "idle" is evidence, not a verdict.
+let usage = null, usageErr = '';
+const USAGE_ROW = {
+  idle:    { title:'Attached but idle', bills:'yes' },
+  low:     { title:'Attached, low usage', bills:'yes' },
+  unknown: { title:'Usage cannot be judged', bills:'maybe' },
+};
+
+async function loadUsage(sub, refresh) {
+  try {
+    const u = await api(`/api/usage?sub=${encodeURIComponent(sub)}${refresh ? '&refresh=1' : ''}`);
+    if ($('sub').value !== sub) return;
+    usage = u;
+  } catch (e) { usageErr = e.message; }
+  renderOverview(); renderSuspects();
+}
+
+// Everything suspected, whole subscription: idle/low-use resources (costliest first), then structural orphans.
+function allSuspects() {
+  const real = new Map(rgList.map(r => [r.name.toLowerCase(), r.name]));
+  const fromUsage = (usage ? usage.items : []).filter(i => USAGE_ROW[i.state])
+    .map(i => ({ rule:'usage-' + i.state, ...USAGE_ROW[i.state], id:i.id, name:i.name, type:i.type,
+      resourceGroup: real.get(i.resourceGroup) || i.resourceGroup, detail:`${i.detail} — last ${usage.days} days` }));
+  return [...fromUsage, ...data.suspects];
 }
 
 function renderCost() {
@@ -444,7 +475,7 @@ const csvQ = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
 
 function suspectRows() {
   const wanted = new Set(data.envs.map(e => e.rg.toLowerCase()));
-  return data.suspects.filter(s => !sState.sel || wanted.has(String(s.resourceGroup).toLowerCase()));
+  return allSuspects().filter(s => !sState.sel || wanted.has(String(s.resourceGroup).toLowerCase()));
 }
 
 function renderSuspects() {
@@ -460,7 +491,8 @@ function renderSuspects() {
 
   const vis = rows.filter(s => sState.f === 'all' || (sState.f === 'bills' ? s.bills === 'yes' : s.rule === sState.f));
   $('sTitle').textContent = `Suspected resources (${vis.length})` +
-    (cost ? ` — ${money(vis.reduce((a, s) => a + (costOf(s.id) || 0), 0))} in the last ${cost.days} days` : '');
+    (cost ? ` — ${money(vis.reduce((a, s) => a + (costOf(s.id) || 0), 0))} in the last ${cost.days} days` : '') +
+    (usage ? '' : usageErr ? ' · usage check failed: ' + usageErr : ' · checking usage of costly resources…');
   $('sRows').innerHTML = !vis.length ? '<p class="muted" style="padding:12px">Nothing suspected.</p>' :
     '<table><tr><th>resource</th><th>resource group</th><th>why suspected</th><th>billing</th><th>cost, 30 days</th></tr>' +
     vis.map(s => `<tr><td>${s.id ? `<a href="${esc(portal(s.id))}" target="_blank" rel="noopener">${esc(s.name)}</a>` : esc(s.name)}<div class="type">${esc(shortType(s.type))}</div></td>

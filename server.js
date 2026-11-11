@@ -4,6 +4,7 @@
 //   - Two Azure endpoints are called, both query-only (POST, but nothing is written):
 //       Resource Graph   - what exists and how it is configured
 //       Cost Management  - what it cost in the last 30 days
+//     plus one GET: Azure Monitor metrics - whether the costly resources were used at all
 //   - Every KQL string is a constant in Q below. Browser input never enters KQL.
 //     The subscription id goes into the request's `subscriptions` scope field,
 //     resource group names are only used to filter rows in memory.
@@ -20,6 +21,7 @@ const path = require('path');
 const { exec } = require('child_process');
 const { TYPES, runChecks, defenderRows } = require('./checks');
 const { SUSPECT_TYPES, findSuspects } = require('./suspects');
+const { USAGE_RULES, judge, idInfo } = require('./usage');
 
 const PORT = Number(process.env.PORT) || 4173;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
@@ -187,6 +189,74 @@ const fetchCost = (sub, refresh) =>
     };
   }, refresh, COST_TTL);
 
+// ---- Azure Monitor metrics: was a costly resource used in the last 30 days? ----
+// One GET per resource, 1-6 s each. So only resources that cost real money are checked,
+// a few at a time, and the result is cached as long as the cost data.
+// The rules (which metric, what counts as idle) live in usage.js.
+const USAGE_MIN_COST = 5;  // skip resources cheaper than this in the period (currency of the bill)
+const USAGE_MAX = 60;      // never check more than this many, costliest first
+const USAGE_PARALLEL = 8;
+
+async function metricsOf(id, names) {
+  const bearer = await getToken();
+  const span = new Date(Date.now() - COST_DAYS * 86400000).toISOString() + '/' + new Date().toISOString();
+  const url = `${COST_HOST}${encodeURI(id.slice(1))}/providers/Microsoft.Insights/metrics?api-version=2023-10-01` +
+    `&metricnames=${encodeURIComponent(names.join(','))}&timespan=${encodeURIComponent(span)}` +
+    '&interval=P1D&aggregation=total,average,maximum&AutoAdjustTimegrain=true';
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + bearer } });
+    const text = await res.text();
+    if (res.status === 429 && attempt < 2) {
+      await new Promise((r) => setTimeout(r, Math.min(Number(res.headers.get('retry-after')) || 5, 20) * 1000));
+      continue;
+    }
+    if (res.status === 404) return null; // resource was deleted during the period
+    if (!res.ok) throw new Error(`Monitor ${res.status}: ${text.slice(0, 200)}`);
+    const out = {};
+    for (const v of JSON.parse(text).value || []) {
+      const points = ((v.timeseries || [])[0] || {}).data || [];
+      const seen = points.filter((x) => x.total != null || x.average != null || x.maximum != null);
+      if (!seen.length) continue; // Azure has no data for this metric
+      out[v.name.value] = {
+        total: seen.reduce((a, x) => a + (x.total || 0), 0),
+        max: Math.max(...seen.map((x) => x.maximum || 0)),
+        avg: seen.reduce((a, x) => a + (x.average || 0), 0) / seen.length,
+      };
+    }
+    return out;
+  }
+}
+
+// Run fn over items, at most `size` at a time. Keeps order.
+async function pool(items, size, fn) {
+  const out = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i]); }
+  }));
+  return out;
+}
+
+const fetchUsage = (sub, refresh) =>
+  cached('usage:' + sub, async () => {
+    const [cost, data] = await Promise.all([fetchCost(sub), fetchSub(sub)]);
+    const byId = new Map(data.net.map((r) => [lower(r.id), r])); // configuration, for rules that need it
+    // Ids come from Azure's cost data, never from the browser. Still: only this subscription.
+    const candidates = cost.resources
+      .map((r) => ({ ...r, ...idInfo(r.id) }))
+      .filter((r) => r.id.startsWith(`/subscriptions/${sub}/`) && r.cost >= USAGE_MIN_COST && USAGE_RULES[r.type])
+      .slice(0, USAGE_MAX);
+    const items = await pool(candidates, USAGE_PARALLEL, async (r) => {
+      try {
+        const metrics = await metricsOf(r.id, USAGE_RULES[r.type].metrics);
+        return metrics && { ...r, ...judge(r.type, metrics, byId.get(r.id)) };
+      } catch (e) {
+        return { ...r, state: 'unknown', detail: e.message };
+      }
+    });
+    return { days: COST_DAYS, minCost: USAGE_MIN_COST, currency: cost.currency, items: items.filter(Boolean), fetchedAt: new Date().toISOString() };
+  }, refresh, COST_TTL);
+
 // Short column label per resource group: dev / stg / prod when the name says so, else the name.
 function makeEnvs(rgs) {
   const guess = (rg) => {
@@ -236,6 +306,7 @@ const routes = {
   '/api/rgs': async (p) => listRgs(await validSub(p.get('sub')), p.has('refresh')),
   '/api/audit': audit,
   '/api/cost': async (p) => fetchCost(await validSub(p.get('sub')), p.has('refresh')),
+  '/api/usage': async (p) => fetchUsage(await validSub(p.get('sub')), p.has('refresh')),
 };
 
 const server = http.createServer(async (req, res) => {
