@@ -75,6 +75,8 @@
   .bar i, .legend i { display:block; height:100%; }
   .sev-High { background:var(--sev-high); } .sev-Medium { background:var(--sev-med); } .sev-Low { background:var(--sev-low); }
   .sev-Unknown { background:var(--sev-unk); } .sev-review { background:var(--sev-rev); }
+  .cost-bar { background:var(--accent); }
+  .bar-row.off .bar i { opacity:.4; } .bar-row.on > span:first-child { font-weight:600; }
   .legend { display:flex; flex-wrap:wrap; gap:12px; padding:0 12px 12px; color:var(--muted); }
   .legend span { display:flex; gap:5px; align-items:center; } .legend i { width:10px; height:10px; border-radius:2px; }
   .type, .muted { color:var(--muted); }
@@ -110,6 +112,8 @@
   <div class="panel"><h2>Failed checks per resource group</h2><div id="oEnv"><p class="muted" style="padding:12px">No audit run yet.</p></div></div>
   <div class="panel"><h2>Failed checks per category</h2><div id="oCat"></div></div>
   <div class="panel wide"><h2>Fix first <span class="muted">— click a row to open it in Audit</span></h2><div id="oTop"></div></div>
+  <div class="panel"><h2 id="oCostTitle">Cost per resource group</h2><div id="oCost"><p class="muted" style="padding:12px">No audit run yet.</p></div></div>
+  <div class="panel"><h2>Costliest resources <span class="muted">— whole subscription</span></h2><div id="oCostTop"></div></div>
 </main>
 
 <main id="audit" hidden>
@@ -217,8 +221,10 @@ async function run(refresh) {
     data = await api(`/api/audit?sub=${encodeURIComponent(sub)}&rgs=${rgs.map(encodeURIComponent).join(',')}${refresh ? '&refresh=1' : ''}`);
     $('meta').textContent = `data from ${new Date(data.fetchedAt).toLocaleTimeString()} · ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
+    cost = null; costErr = '';
     buildCompare(data);
     renderOverview(); renderAudit(); renderSuspects(); renderCompare();
+    loadCost(sub, refresh); // slow (3-5 s), so not awaited: the audit shows first, cost fills in after
   } catch (e) { fail(e); }
 }
 
@@ -268,7 +274,8 @@ function renderOverview() {
     tile('audit:fail', sum(byEnv, t => t.High), 'High severity fails', 'bad') +
     tile('audit:review', sum(byEnv, t => t.review), 'Need review', 'warn') +
     tile('suspect', data.suspects.length, 'Suspected resources') +
-    tile('suspect', data.suspects.filter(s => s.bills === 'yes').length, 'Suspected, billing now', 'bad');
+    tile('suspect', data.suspects.filter(s => s.bills === 'yes').length, 'Suspected, billing now', 'bad') +
+    `<div class="tile" style="cursor:default"><b>${cost ? money(selectedCost()) : costErr ? 'n/a' : '…'}</b><span>Cost of selected groups, 30 days</span></div>`;
 
   const chart = (m, sort) => {
     const rows = [...m].filter(([, t]) => !sort || fails(t) + t.review > 0); // categories: hide empty ones
@@ -294,6 +301,58 @@ function renderOverview() {
     '<table><tr><th>severity</th><th>finding</th><th>category</th><th>fails in</th><th>resources</th></tr>' +
     top.map(x => `<tr class="click" data-c="${esc(x.c.id)}"><td><span class="badge ${esc(x.c.severity)}">${esc(x.c.severity)}</span></td>
       <td>${esc(x.c.question)}</td><td class="muted">${esc(x.c.category)}</td><td>${esc(x.bad.join(', '))}</td><td class="n">${x.flagged}</td></tr>`).join('') + '</table>';
+}
+
+// ---------- cost (Overview panels + Suspected column) ----------
+// From /api/cost: actual cost of the last 30 days for the WHOLE subscription.
+// Read "delete this, save that" with care: it is what the thing cost in the past 30 days,
+// and it still counts resources that were deleted during that time.
+let cost = null, costErr = '';
+const money = v => new Intl.NumberFormat(undefined, { style:'currency', currency:(cost && cost.currency) || 'EUR' }).format(v);
+const selectedRgs = () => new Set((data ? data.envs : []).map(e => e.rg.toLowerCase()));
+const selectedCost = () => { const sel = selectedRgs(); return cost.groups.filter(g => sel.has(g.name)).reduce((a, g) => a + g.cost, 0); };
+
+// Cost of one resource including its children (a SQL server's databases are separate cost rows).
+function costOf(id) {
+  if (!cost || !id) return null;
+  const k = id.toLowerCase();
+  return cost.resources.reduce((a, r) => a + (r.id === k || r.id.startsWith(k + '/') ? r.cost : 0), 0);
+}
+
+// "/subscriptions/x/resourcegroups/rg/providers/ns/type/name/type2/name2" -> name, type, rg
+function idParts(id) {
+  const p = id.split('/providers/').pop().split('/');
+  return { name: p.filter((_, i) => i >= 2 && i % 2 === 0).join('/') || id.split('/').pop(),
+    type: [p[0], ...p.filter((_, i) => i % 2 === 1)].join('/'),
+    rg: (/\/resourcegroups\/([^/]+)/.exec(id) || [])[1] || '' };
+}
+
+async function loadCost(sub, refresh) {
+  renderCost();
+  try {
+    const c = await api(`/api/cost?sub=${encodeURIComponent(sub)}${refresh ? '&refresh=1' : ''}`);
+    if ($('sub').value !== sub) return; // user switched subscription meanwhile
+    cost = c;
+  } catch (e) { costErr = e.message; }
+  renderOverview(); renderCost(); renderSuspects();
+}
+
+function renderCost() {
+  const wait = `<p class="muted" style="padding:12px">${costErr ? 'Cost not available: ' + esc(costErr) : 'loading cost…'}</p>`;
+  if (!cost) { $('oCostTitle').textContent = 'Cost per resource group'; $('oCost').innerHTML = $('oCostTop').innerHTML = wait; return; }
+  const sel = selectedRgs();
+  const real = new Map(rgList.map(r => [r.name.toLowerCase(), r.name])); // cost names are lowercase
+  const max = Math.max(1, ...cost.groups.map(g => g.cost));
+  $('oCostTitle').textContent = `Cost per resource group — last ${cost.days} days, ${money(cost.total)} in total`;
+  $('oCost').innerHTML = `<div class="bars">${cost.groups.map(g => {
+    const label = !g.name ? '(no resource group)' : real.get(g.name) || g.name + ' (no longer exists)';
+    return `<div class="bar-row ${sel.has(g.name) ? 'on' : 'off'}"><span title="${esc(label)}">${esc(label)}</span>
+      <div class="bar"><i class="cost-bar" style="width:${Math.max(0, g.cost) / max * 100}%"></i></div><span class="muted">${money(g.cost)}</span></div>`;
+  }).join('')}</div><div class="legend"><span><i class="cost-bar"></i>selected</span><span><i class="cost-bar" style="opacity:.4"></i>not selected</span></div>`;
+  $('oCostTop').innerHTML = '<table><tr><th>resource</th><th>resource group</th><th>cost, 30 days</th></tr>' +
+    cost.resources.slice(0, 10).map(r => { const p = idParts(r.id);
+      return `<tr><td><a href="${esc(portal(r.id))}" target="_blank" rel="noopener">${esc(p.name)}</a><div class="type">${esc(shortType(p.type))}</div></td>
+        <td>${esc(real.get(p.rg) || p.rg)}</td><td class="n">${money(r.cost)}</td></tr>`; }).join('') + '</table>';
 }
 
 $('oTiles').onclick = e => {
@@ -400,20 +459,22 @@ function renderSuspects() {
     rules.map(([id, title]) => tile(id, rows.filter(s => s.rule === id).length, title)).join('');
 
   const vis = rows.filter(s => sState.f === 'all' || (sState.f === 'bills' ? s.bills === 'yes' : s.rule === sState.f));
-  $('sTitle').textContent = `Suspected resources (${vis.length})`;
+  $('sTitle').textContent = `Suspected resources (${vis.length})` +
+    (cost ? ` — ${money(vis.reduce((a, s) => a + (costOf(s.id) || 0), 0))} in the last ${cost.days} days` : '');
   $('sRows').innerHTML = !vis.length ? '<p class="muted" style="padding:12px">Nothing suspected.</p>' :
-    '<table><tr><th>resource</th><th>resource group</th><th>why suspected</th><th>cost</th></tr>' +
+    '<table><tr><th>resource</th><th>resource group</th><th>why suspected</th><th>billing</th><th>cost, 30 days</th></tr>' +
     vis.map(s => `<tr><td>${s.id ? `<a href="${esc(portal(s.id))}" target="_blank" rel="noopener">${esc(s.name)}</a>` : esc(s.name)}<div class="type">${esc(shortType(s.type))}</div></td>
       <td>${esc(s.resourceGroup)}</td><td>${esc(s.title)}<div class="muted">${esc(s.detail)}</div></td>
-      <td><span class="badge ${BILLS[s.bills][0]}">${BILLS[s.bills][1]}</span></td></tr>`).join('') + '</table>';
+      <td><span class="badge ${BILLS[s.bills][0]}">${BILLS[s.bills][1]}</span></td>
+      <td class="n">${costOf(s.id) == null ? (costErr ? 'n/a' : '…') : money(costOf(s.id))}</td></tr>`).join('') + '</table>';
   $('sCsv').disabled = !rows.length;
 }
 
 $('sTiles').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { sState.f = b.dataset.f; renderSuspects(); } };
 $('sSel').onchange = e => { sState.sel = e.target.checked; renderSuspects(); };
 $('sCsv').onclick = () => {
-  const lines = [['Resource', 'Type', 'Resource Group', 'Why Suspected', 'Detail', 'Bills', 'Resource Link'].map(csvQ).join(',')];
-  for (const s of suspectRows()) lines.push([s.name, s.type, s.resourceGroup, s.title, s.detail, s.bills, s.id ? portal(s.id) : ''].map(csvQ).join(','));
+  const lines = [['Resource', 'Type', 'Resource Group', 'Why Suspected', 'Detail', 'Bills', 'Cost 30 Days', 'Resource Link'].map(csvQ).join(',')];
+  for (const s of suspectRows()) lines.push([s.name, s.type, s.resourceGroup, s.title, s.detail, s.bills, costOf(s.id) ?? '', s.id ? portal(s.id) : ''].map(csvQ).join(','));
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type:'text/csv' }));
   a.download = 'azure-suspected-' + new Date().toISOString().slice(0, 10) + '.csv';

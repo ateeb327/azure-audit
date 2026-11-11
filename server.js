@@ -1,7 +1,9 @@
 // Azure audit viewer. Local, read-only.
 //
 // Read-only by construction:
-//   - The only Azure call is the Resource Graph query endpoint (POST, but query-only).
+//   - Two Azure endpoints are called, both query-only (POST, but nothing is written):
+//       Resource Graph   - what exists and how it is configured
+//       Cost Management  - what it cost in the last 30 days
 //   - Every KQL string is a constant in Q below. Browser input never enters KQL.
 //     The subscription id goes into the request's `subscriptions` scope field,
 //     resource group names are only used to filter rows in memory.
@@ -97,9 +99,9 @@ async function arg(query, subscriptions) {
 
 // ---- cache: key -> { at, promise }. Concurrent callers share one fetch. ----
 const cache = new Map();
-function cached(key, fn, refresh) {
+function cached(key, fn, refresh, ttl = TTL) {
   const hit = cache.get(key);
-  if (hit && !refresh && Date.now() - hit.at < TTL) return hit.promise;
+  if (hit && !refresh && Date.now() - hit.at < ttl) return hit.promise;
   const promise = fn();
   cache.set(key, { at: Date.now(), promise });
   promise.catch(() => cache.delete(key));
@@ -126,6 +128,64 @@ const fetchSub = (sub, refresh) =>
     ]);
     return { net, all, extra, defender, fetchedAt: new Date().toISOString() };
   }, refresh);
+
+// ---- Cost Management: actual cost of the last 30 days, grouped by one dimension ----
+// Slow (3-5 s per query) and rate limited, so it has its own route and a long cache.
+// Azure refreshes cost data every few hours; asking more often returns the same numbers.
+// The period includes resources that were deleted during those 30 days.
+const COST_DAYS = 30;
+const COST_TTL = 60 * 60 * 1000;
+const COST_HOST = 'https://management.azure.com/';
+
+async function costBy(sub, dimension) {
+  const bearer = await getToken();
+  const day = (ms) => new Date(ms).toISOString().slice(0, 10) + 'T00:00:00Z';
+  const body = JSON.stringify({
+    type: 'ActualCost',
+    timeframe: 'Custom',
+    timePeriod: { from: day(Date.now() - COST_DAYS * 86400000), to: day(Date.now()) },
+    dataset: {
+      granularity: 'None',
+      aggregation: { totalCost: { name: 'Cost', function: 'Sum' } },
+      grouping: [{ type: 'Dimension', name: dimension }],
+    },
+  });
+  const out = [];
+  let url = `${COST_HOST}subscriptions/${sub}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`;
+  let retries = 0;
+  while (url) {
+    const res = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, body });
+    const text = await res.text();
+    if (res.status === 429 && retries++ < 2) {
+      const hint = [...res.headers].find(([k]) => k.endsWith('retry-after'));
+      await new Promise((r) => setTimeout(r, Math.min(Number(hint && hint[1]) || 5, 20) * 1000));
+      continue;
+    }
+    if (!res.ok) throw new Error(`Cost Management ${res.status}: ${text.slice(0, 500)}`);
+    const p = JSON.parse(text).properties || {};
+    const col = (name) => (p.columns || []).findIndex((c) => c.name === name);
+    const [iCost, iKey, iCur] = [col('Cost'), col(dimension), col('Currency')];
+    for (const r of p.rows || []) out.push({ key: lower(r[iKey]), cost: r[iCost], currency: r[iCur] });
+    // Next page: only ever follow a link back to Azure itself, the token goes with it.
+    url = p.nextLink && p.nextLink.startsWith(COST_HOST) ? p.nextLink : null;
+  }
+  return out;
+}
+
+const fetchCost = (sub, refresh) =>
+  cached('cost:' + sub, async () => {
+    const [groups, resources] = await Promise.all([costBy(sub, 'ResourceGroup'), costBy(sub, 'ResourceId')]);
+    const round = (v) => Math.round(v * 100) / 100;
+    const list = (rows, field) => rows.map((r) => ({ [field]: r.key, cost: round(r.cost) })).sort((a, b) => b.cost - a.cost);
+    return {
+      days: COST_DAYS,
+      currency: (groups[0] || resources[0] || {}).currency || '',
+      total: round(groups.reduce((a, g) => a + g.cost, 0)),
+      groups: list(groups, 'name'),       // names come back lowercase
+      resources: list(resources, 'id'),   // ids come back lowercase; child resources have their own row
+      fetchedAt: new Date().toISOString(),
+    };
+  }, refresh, COST_TTL);
 
 // Short column label per resource group: dev / stg / prod when the name says so, else the name.
 function makeEnvs(rgs) {
@@ -175,6 +235,7 @@ const routes = {
   '/api/subscriptions': (p) => listSubs(p.has('refresh')),
   '/api/rgs': async (p) => listRgs(await validSub(p.get('sub')), p.has('refresh')),
   '/api/audit': audit,
+  '/api/cost': async (p) => fetchCost(await validSub(p.get('sub')), p.has('refresh')),
 };
 
 const server = http.createServer(async (req, res) => {
