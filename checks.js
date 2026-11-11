@@ -1,4 +1,7 @@
-// Check catalog. One entry per question in the audit sheet ("Networks / Connectivity" block).
+// Check catalog. One entry per question in the audit sheet.
+// Blocks covered: Networks / Connectivity, Databases, Storage Accounts, Compute, AuthN and AuthZ, Key Vault.
+// Not covered (need APIs other than Resource Graph): diagnostic settings, SQL auditing,
+// encryption details, role assignments, usage metrics.
 //
 // Each check gets a context for ONE environment (= one resource group) and returns:
 //   { status, answer, items:[{ name, id, detail, bad }] }
@@ -11,13 +14,22 @@
 //
 // Checks only read the rows handed to them. No Azure calls happen here.
 
-const NET_TYPES = [
+// Resource types the server fetches (with full properties) for the checks.
+const TYPES = [
   'microsoft.network/virtualnetworks',
   'microsoft.network/networksecuritygroups',
   'microsoft.network/privateendpoints',
   'microsoft.network/natgateways',
   'microsoft.network/publicipaddresses',
   'microsoft.network/networkwatchers/flowlogs',
+  'microsoft.network/networkinterfaces',
+  'microsoft.sql/servers',
+  'microsoft.dbforpostgresql/flexibleservers',
+  'microsoft.storage/storageaccounts',
+  'microsoft.app/containerapps',
+  'microsoft.app/managedenvironments',
+  'microsoft.compute/virtualmachines',
+  'microsoft.keyvault/vaults',
 ];
 
 const lower = (s) => String(s || '').toLowerCase();
@@ -66,9 +78,28 @@ function ruleSignature(nsg) {
   );
 }
 
+const sources = (p) => p.sourceAddressPrefix || (p.sourceAddressPrefixes || []).join(',') || '?';
+
+// Private endpoint connections on the parent resource that are approved.
+const approvedPe = (p) =>
+  (p.privateEndpointConnections || []).filter((c) => c.properties?.privateLinkServiceConnectionState?.status === 'Approved').length;
+
+// Public access is closed when it is switched off, or the firewall denies by default.
+const networkClosed = (p) => p.publicNetworkAccess === 'Disabled' || p.networkAcls?.defaultAction === 'Deny';
+
+// Container app role, by name. Rule agreed with the user: "api" or "backend" = backend.
+const appRole = (name) => (/api|backend/i.test(name) ? 'backend' : /front/i.test(name) ? 'frontend' : 'unclassified');
+
+// Env var NAMES that suggest a secret. Values are never read or shown.
+const SECRET_NAME = /(secret|password|passwd|pwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|conn(ection)?[_-]?str|_key$)/i;
+
 const NO_NSG_OK = new Set(['gatewaysubnet', 'azurebastionsubnet', 'azurefirewallsubnet', 'azurefirewallmanagementsubnet']);
 
 const NET = { parameter: 'Security', category: 'Networks / Connectivity' };
+const DB = { parameter: 'Security', category: 'Databases', resource: 'Postgres / SQL' };
+const ST = { parameter: 'Security', category: 'Storage Accounts', resource: 'Blob Storage' };
+const VM = { parameter: 'Security', category: 'Compute', resource: 'Jump Servers' };
+const AUTH = { parameter: 'Security', category: 'AuthN and AuthZ', resource: 'Container Apps' };
 
 const CHECKS = [
   {
@@ -308,6 +339,258 @@ const CHECKS = [
       return bad ? res('fail', `${bad} of ${items.length} public IPs attached to nothing.`, items) : res('pass', 'All public IPs in use.', items);
     },
   },
+
+  // ---------- Databases ----------
+  {
+    id: 'db-private', ...DB,
+    question: 'All DBs are on Private Endpoints ?',
+    run(c) {
+      if (!c.sqls.length && !c.pgs.length) return res('na', 'No SQL or Postgres servers.');
+      const items = [
+        ...c.sqls.map((s) => {
+          const pe = approvedPe(s.properties || {});
+          return { name: s.name, id: s.id, bad: !pe, detail: `SQL server: ${n(pe, 'approved private endpoint')}` };
+        }),
+        ...c.pgs.map((s) => {
+          const pe = approvedPe(s.properties || {}), subnet = s.properties?.network?.delegatedSubnetResourceId;
+          return { name: s.name, id: s.id, bad: !pe && !subnet,
+            detail: 'Postgres: ' + (subnet ? `VNet-integrated in ${subnetPath(subnet)}` : n(pe, 'approved private endpoint')) };
+        }),
+      ];
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} database servers have no private path.`, items)
+                 : res('pass', `All ${items.length} database servers reachable privately.`, items);
+    },
+  },
+  {
+    id: 'db-public', ...DB,
+    question: 'Public network access on databases disabled?',
+    run(c) {
+      if (!c.sqls.length && !c.pgs.length) return res('na', 'No SQL or Postgres servers.');
+      const row = (s, access, kind) => ({ name: s.name, id: s.id, bad: access !== 'Disabled', detail: `${kind}: public network access ${access || 'not set'}` });
+      const items = [
+        ...c.sqls.map((s) => row(s, s.properties?.publicNetworkAccess, 'SQL server')),
+        ...c.pgs.map((s) => row(s, s.properties?.network?.publicNetworkAccess, 'Postgres')),
+      ];
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} database servers allow public network access.`, items)
+                 : res('pass', 'Public network access disabled on every database server.', items);
+    },
+  },
+  {
+    id: 'db-entra', ...DB,
+    question: 'Azure Entra based Auth on Databases ?',
+    run(c) {
+      if (!c.sqls.length && !c.pgs.length) return res('na', 'No SQL or Postgres servers.');
+      let mixed = 0;
+      const items = [
+        ...c.sqls.map((s) => {
+          const a = s.properties?.administrators;
+          if (a && !a.azureADOnlyAuthentication) mixed++;
+          return { name: s.name, id: s.id, bad: !a,
+            detail: 'SQL server: ' + (!a ? 'no Entra admin, SQL login only' : a.azureADOnlyAuthentication ? 'Entra only' : 'Entra admin set, SQL login still allowed') };
+        }),
+        ...c.pgs.map((s) => {
+          const a = s.properties?.authConfig || {}, entra = a.activeDirectoryAuth === 'Enabled', pw = a.passwordAuth !== 'Disabled';
+          if (entra && pw) mixed++;
+          return { name: s.name, id: s.id, bad: !entra,
+            detail: 'Postgres: ' + (!entra ? 'Entra auth off, password only' : pw ? 'Entra auth on, password still allowed' : 'Entra only') };
+        }),
+      ];
+      const bad = badCount(items);
+      if (bad) return res('fail', `${bad} of ${items.length} database servers have no Entra auth.`, items);
+      return mixed ? res('review', `Entra auth on everywhere, but ${mixed} still allow password login.`, items)
+                   : res('pass', 'Entra-only auth on every database server.', items);
+    },
+  },
+
+  // ---------- Storage ----------
+  {
+    id: 'storage-identity', ...ST,
+    question: 'Storaged accounts accessed via managed identities?',
+    run(c) {
+      if (!c.storages.length) return res('na', 'No storage accounts.');
+      const items = c.storages.map((s) => {
+        const keys = s.properties?.allowSharedKeyAccess !== false; // unset means allowed
+        return { name: s.name, id: s.id, bad: keys, detail: keys ? 'shared key access allowed (keys bypass identity)' : 'shared key access off, identity only' };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} storage accounts still allow shared key access.`, items)
+                 : res('pass', 'Shared key access off on every storage account.', items);
+    },
+  },
+  {
+    id: 'storage-pe', ...ST,
+    question: 'Private Endpoint Enabled?',
+    run(c) {
+      if (!c.storages.length) return res('na', 'No storage accounts.');
+      const items = c.storages.map((s) => {
+        const pe = approvedPe(s.properties || {});
+        return { name: s.name, id: s.id, bad: !pe, detail: n(pe, 'approved private endpoint') };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} storage accounts have no private endpoint.`, items)
+                 : res('pass', 'Every storage account has a private endpoint.', items);
+    },
+  },
+  {
+    id: 'storage-network', ...ST,
+    question: 'Storage accounts restrict network access?',
+    run(c) {
+      if (!c.storages.length) return res('na', 'No storage accounts.');
+      const items = c.storages.map((s) => {
+        const p = s.properties || {}, acl = p.networkAcls || {};
+        return { name: s.name, id: s.id, bad: !networkClosed(p),
+          detail: `public access ${p.publicNetworkAccess || 'not set'}, firewall default ${acl.defaultAction || 'not set'}, ${n((acl.ipRules || []).length, 'IP rule')}, ${n((acl.virtualNetworkRules || []).length, 'VNet rule')}` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} storage accounts open to all networks.`, items)
+                 : res('pass', 'Every storage account denies by default or has public access off.', items);
+    },
+  },
+
+  // ---------- Compute: container apps ----------
+  {
+    id: 'ca-backend-private', parameter: 'Security', category: 'Compute', resource: 'Container Apps',
+    question: 'Backend Apps Private?',
+    run(c) {
+      if (!c.apps.length) return res('na', 'No container apps.');
+      let unclear = 0;
+      const items = c.apps.map((a) => {
+        const p = a.properties || {}, ing = p.configuration?.ingress;
+        const env = c.all.appEnvs.get(lower(p.managedEnvironmentId || p.environmentId));
+        // "external" ingress on an internal environment is still VNet-only.
+        const internalEnv = env?.properties?.vnetConfiguration?.internal === true;
+        const isPublic = !!ing?.external && !internalEnv;
+        const role = appRole(a.name);
+        if (isPublic && role === 'unclassified') unclear++;
+        const exposure = !ing ? 'no ingress' : isPublic ? 'public internet' : ing.external ? 'VNet only (internal environment)' : 'environment only';
+        return { name: a.name, id: a.id, bad: isPublic && role === 'backend', detail: `${role}: ${exposure}` };
+      });
+      const bad = badCount(items);
+      if (bad) return res('fail', `${n(bad, 'backend app')} reachable from the public internet.`, items);
+      return unclear ? res('review', `No backend app is public. ${n(unclear, 'public app')} could not be classified by name.`, items)
+                     : res('pass', 'No backend app is reachable from the public internet.', items);
+    },
+  },
+
+  // ---------- Compute: jump servers ----------
+  {
+    id: 'vm-list', ...VM,
+    question: "Are there Jump Servers? If Yes, What's the Use ?",
+    run(c) {
+      if (!c.vms.length) return res('na', 'No VMs.');
+      const items = c.vms.map((v) => {
+        const p = v.properties || {};
+        return { name: v.name, id: v.id, bad: false,
+          detail: `${p.hardwareProfile?.vmSize || '?'}, ${p.extended?.instanceView?.powerState?.displayStatus || 'state unknown'}, password login ${p.osProfile?.linuxConfiguration?.disablePasswordAuthentication ? 'off' : 'on or unknown'}` };
+      });
+      return res('review', `${n(items.length, 'VM')}. Confirm each is still needed.`, items);
+    },
+  },
+  {
+    id: 'vm-ports', ...VM,
+    question: 'Which ports are Open?',
+    run(c) {
+      if (!c.vms.length) return res('na', 'No VMs.');
+      const items = c.vms.map((vm) => {
+        const nics = (vm.properties?.networkProfile?.networkInterfaces || []).map((x) => c.all.nics.get(lower(x.id))).filter(Boolean);
+        const nsgIds = new Set();
+        let publicIp = false;
+        for (const nic of nics) {
+          if (nic.properties?.networkSecurityGroup?.id) nsgIds.add(lower(nic.properties.networkSecurityGroup.id));
+          for (const ic of nic.properties?.ipConfigurations || []) {
+            if (ic.properties?.publicIPAddress) publicIp = true;
+            const subnet = c.all.subnets.get(lower(ic.properties?.subnet?.id));
+            if (subnet?.properties?.networkSecurityGroup?.id) nsgIds.add(lower(subnet.properties.networkSecurityGroup.id));
+          }
+        }
+        const nsgs = [...nsgIds].map((id) => c.all.nsgs.get(id)).filter(Boolean);
+        const allow = nsgs.flatMap((g) => (g.properties?.securityRules || [])
+          .filter((r) => r.properties?.direction === 'Inbound' && r.properties?.access === 'Allow')
+          .map((r) => `${ports(r.properties)} from ${sources(r.properties)}`));
+        const open = nsgs.flatMap(openInboundRules).length;
+        return { name: vm.name, id: vm.id, bad: !nsgs.length || open > 0,
+          detail: `public IP: ${publicIp ? 'yes' : 'no'}; ` +
+            (!nsgs.length ? 'no NSG on NIC or subnet' : `inbound allow: ${allow.join('; ') || 'none'}`) + (open ? ` (${open} open to any source)` : '') };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} VMs have ports open to any source or no NSG.`, items)
+                 : res('pass', 'No VM port is open to any source.', items);
+    },
+  },
+
+  // ---------- AuthN and AuthZ ----------
+  {
+    id: 'ca-identity', ...AUTH,
+    question: 'All container apps using passwordless authN using managed identities?',
+    run(c) {
+      if (!c.apps.length) return res('na', 'No container apps.');
+      const items = c.apps.map((a) => {
+        const type = a.identity?.type || 'None';
+        const pwRegs = (a.properties?.configuration?.registries || []).filter((r) => r.passwordSecretRef).map((r) => r.server);
+        const noId = /^none$/i.test(type);
+        return { name: a.name, id: a.id, bad: noId || pwRegs.length > 0,
+          detail: `identity ${type}` + (pwRegs.length ? `; registry pulled with password: ${pwRegs.join(', ')}` : '; registry via identity or none') };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} container apps lack a managed identity or pull images with a password.`, items)
+                 : res('pass', 'Every container app has a managed identity and no password-based registry.', items);
+    },
+  },
+  {
+    id: 'ca-env-secrets', ...AUTH,
+    question: "No Secrets are there in container apps' env variables?",
+    run(c) {
+      if (!c.apps.length) return res('na', 'No container apps.');
+      // Heuristic on env var NAMES only. A secret under an innocent name is not caught.
+      const items = c.apps.map((a) => {
+        const env = (a.properties?.template?.containers || []).flatMap((k) => k.env || []);
+        const plain = env.filter((e) => !e.secretRef);
+        const risky = plain.filter((e) => SECRET_NAME.test(e.name)).map((e) => e.name);
+        const secrets = a.properties?.configuration?.secrets || [];
+        const fromKv = secrets.filter((s) => s.keyVaultUrl).length;
+        return { name: a.name, id: a.id, bad: risky.length > 0,
+          detail: (risky.length ? `plain env vars with secret-like names: ${risky.join(', ')}; ` : '') +
+            `${plain.length} plain, ${env.length - plain.length} secret refs; ${n(secrets.length, 'app secret')}, ${fromKv} from Key Vault` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} container apps have secret-like names in plain env vars.`, items)
+                 : res('pass', 'No secret-like name found in plain env vars (name check only).', items);
+    },
+  },
+
+  // ---------- Key Vault ----------
+  {
+    id: 'kv-firewall', parameter: 'Security', category: 'Network Exposure & Segmentation', resource: 'Key Vault',
+    question: 'Firewall should be enabled on Key Vault',
+    run(c) {
+      if (!c.kvs.length) return res('na', 'No key vaults.');
+      const items = c.kvs.map((k) => {
+        const p = k.properties || {};
+        return { name: k.name, id: k.id, bad: !networkClosed(p),
+          detail: `public access ${p.publicNetworkAccess || 'not set'}, firewall default ${p.networkAcls?.defaultAction || 'not set'}, ${n(approvedPe(p), 'approved private endpoint')}` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} key vaults open to all networks.`, items)
+                 : res('pass', 'Every key vault denies by default or has public access off.', items);
+    },
+  },
+  {
+    id: 'kv-rbac', parameter: 'Security', category: 'Identity & Authentication', resource: 'Key Vault',
+    question: 'Role-Based Access Control should be used on Azure Keyvault Services (AKV)',
+    run(c) {
+      if (!c.kvs.length) return res('na', 'No key vaults.');
+      const items = c.kvs.map((k) => {
+        const p = k.properties || {};
+        return { name: k.name, id: k.id, bad: p.enableRbacAuthorization !== true,
+          detail: p.enableRbacAuthorization === true ? 'RBAC' : `access policies (${(p.accessPolicies || []).length})` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} key vaults use access policies, not RBAC.`, items)
+                 : res('pass', 'Every key vault uses RBAC.', items);
+    },
+  },
 ];
 
 // rows: network resources of the whole subscription. envs: [{ key, rg }].
@@ -316,6 +599,14 @@ function runChecks(rows, envs) {
   const flowTargets = new Set(
     ofType('microsoft.network/networkwatchers/flowlogs').filter((f) => f.properties?.enabled).map((f) => lower(f.properties.targetResourceId))
   );
+  // Lookups across the whole subscription: a VM's NIC, NSG or subnet may sit in another resource group.
+  const byId = (t) => new Map(ofType(t).map((r) => [lower(r.id), r]));
+  const all = {
+    nics: byId('microsoft.network/networkinterfaces'),
+    nsgs: byId('microsoft.network/networksecuritygroups'),
+    appEnvs: byId('microsoft.app/managedenvironments'),
+    subnets: new Map(ofType('microsoft.network/virtualnetworks').flatMap((v) => (v.properties?.subnets || []).map((s) => [lower(s.id), s]))),
+  };
   const ctx = {};
   for (const env of envs) {
     const here = (t) => ofType(t).filter((r) => lower(r.resourceGroup) === lower(env.rg));
@@ -327,6 +618,13 @@ function runChecks(rows, envs) {
       pes: here('microsoft.network/privateendpoints'),
       nats: here('microsoft.network/natgateways'),
       pips: here('microsoft.network/publicipaddresses'),
+      sqls: here('microsoft.sql/servers'),
+      pgs: here('microsoft.dbforpostgresql/flexibleservers'),
+      storages: here('microsoft.storage/storageaccounts'),
+      apps: here('microsoft.app/containerapps'),
+      vms: here('microsoft.compute/virtualmachines'),
+      kvs: here('microsoft.keyvault/vaults'),
+      all,
       flowTargets,
     };
   }
@@ -340,4 +638,4 @@ function runChecks(rows, envs) {
   });
 }
 
-module.exports = { NET_TYPES, runChecks };
+module.exports = { TYPES, runChecks };

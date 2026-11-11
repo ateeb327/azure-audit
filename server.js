@@ -16,7 +16,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
-const { NET_TYPES, runChecks } = require('./checks');
+const { TYPES, runChecks } = require('./checks');
 
 const PORT = Number(process.env.PORT) || 4173;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
@@ -29,8 +29,8 @@ const Q = {
   subs: `resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name | order by name asc`,
   rgs: `resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' | project name`,
   rgCounts: `resources | summarize n = count() by resourceGroup`,
-  // Network resources with full properties: input for the checks.
-  net: `resources | where type in~ (${NET_TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, properties`,
+  // Resources the checks need, with full properties. The type list lives in checks.js.
+  net: `resources | where type in~ (${TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, identity, properties`,
   // Every resource, light columns: input for the compare tab.
   all: `resources | project id, name, type, resourceGroup, location, kind, sku, tags`,
 };

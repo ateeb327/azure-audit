@@ -84,7 +84,7 @@
 <main id="audit">
   <div class="tiles" id="aTiles"></div>
   <div class="panel">
-    <h2><span id="aTitle">Networks / Connectivity</span><span class="right"><button id="csv" disabled>Export CSV</button></span></h2>
+    <h2><span id="aTitle">Audit questions</span><span class="right"><button id="csv" disabled>Export CSV</button></span></h2>
     <div id="aRows"><p class="muted" style="padding:12px">No audit run yet.</p></div>
   </div>
 </main>
@@ -191,7 +191,8 @@ function renderAudit() {
   const shown = data.checks.filter(c => aState.status === 'all' || envs.some(e => c.results[e].status === aState.status));
   let html = `<table><tr><th>question</th>${data.envs.map(e => `<th title="${esc(e.rg)}">${esc(e.key)}</th>`).join('')}</tr>`, group = null;
   for (const c of shown) {
-    if (c.resource !== group) { group = c.resource; html += `<tr class="group"><td colspan="${envs.length + 1}">${esc(group)}</td></tr>`; }
+    const g = c.category + ' · ' + c.resource; // sheet columns B and C
+    if (g !== group) { group = g; html += `<tr class="group"><td colspan="${envs.length + 1}">${esc(group)}</td></tr>`; }
     html += `<tr><td>${esc(c.question)}</td>${envs.map(e => {
       const r = c.results[e], key = c.id + '|' + e;
       return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status}</span>${esc(r.answer)}</td>`;
