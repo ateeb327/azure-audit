@@ -662,6 +662,20 @@ function runChecks(rows, envs) {
 // Subscription-level findings have no resource group, so they do not appear here.
 const SEVERITY = ['High', 'Medium', 'Low'];
 
+// Defender recommendations that report the same problem as one of the sheet checks above.
+// Key = Defender's assessment id (stable across tenants), value = id of the sheet check.
+// Both rows stay in the Audit tab: the Defender row keeps Defender's exact wording so it can be
+// matched against the portal. The Overview uses this table to count such a pair once.
+const DEFENDER_SAME_AS = {
+  '55ed2823-a834-42bd-96ec-d3d5c97d9c6b': 'kv-rbac',          // Role-Based Access Control should be used on Azure Keyvault Services
+  '52f7826a-ace7-3107-dd0d-4875853c1576': 'kv-firewall',      // Firewall should be enabled on Key Vault
+  'f0553104-cfdb-65e6-759c-002812e38500': 'db-entra',         // SQL servers should have an Azure Active Directory administrator provisioned
+  'c076bfee-3834-4685-8ab5-17f5207c827e': 'db-entra',         // Azure SQL Database should have Azure Active Directory Only Authentication enabled
+  '5d19e32c-489d-407c-9549-15d9ea36a8e0': 'db-entra',         // PostgreSQL flexible server should have Microsoft Entra authentication only enabled
+  '22e93e92-4a31-b4cd-d640-3ef908430aa6': 'db-public',        // Public network access on Azure SQL Database should be disabled
+  '3b363842-30f5-4056-980d-3a40fa5de8b3': 'storage-identity', // Storage accounts should prevent shared key access
+};
+
 function defenderRows(findings, envs) {
   const meta = { parameter: 'Security', category: 'Internal scan' };
   if (findings.error) {
@@ -693,7 +707,8 @@ function defenderRows(findings, envs) {
                 detail: `unhealthy since ${String(f.since || '').slice(0, 10) || 'unknown date'}` })));
       }
       return { id: 'defender-' + key, ...meta, resource: `Defender · ${r.severity || 'Unknown'} severity`, question: r.title,
-        severity: SEVERITY.includes(r.severity) ? r.severity : 'Unknown', results }; // Defender's own rating
+        severity: SEVERITY.includes(r.severity) ? r.severity : 'Unknown', // Defender's own rating
+        sameAs: DEFENDER_SAME_AS[key] || null, results };
     });
 }
 

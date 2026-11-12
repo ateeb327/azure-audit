@@ -255,6 +255,12 @@ function renderOverview() {
   if (!data) return;
   const envs = data.envs.map(e => e.key);
   const blank = () => ({ High:0, Medium:0, Low:0, Unknown:0, review:0 });
+  // A Defender row can report the same problem as a sheet check (c.sameAs, set in checks.js).
+  // When both fail in the same resource group, the Overview counts the sheet check only.
+  // If the sheet check does not fail there, the Defender fail still counts: nothing is hidden.
+  const byId = new Map(data.checks.map(c => [c.id, c]));
+  const repeat = (c, key) => c.sameAs && byId.get(c.sameAs)?.results[key].status === 'fail';
+  let repeats = 0;
   // One row per selected resource group (full name), even when it has no fails.
   const byEnv = new Map(data.envs.map(e => [e.rg, blank()])), byCat = new Map();
   for (const c of data.checks) {
@@ -262,6 +268,7 @@ function renderOverview() {
     if (!byCat.has(c.category)) byCat.set(c.category, blank());
     for (const e of data.envs) {
       const s = c.results[e.key].status;
+      if (s === 'fail' && repeat(c, e.key)) { repeats++; continue; }
       const k = s === 'fail' ? sev : s === 'review' ? 'review' : null;
       if (k) { byEnv.get(e.rg)[k]++; byCat.get(c.category)[k]++; }
     }
@@ -270,7 +277,7 @@ function renderOverview() {
   const sum = (m, f) => [...m.values()].reduce((a, t) => a + f(t), 0);
   const tile = (go, count, label, cls = '') => `<button class="tile ${cls}" data-go="${go}"><b>${count}</b><span>${label}</span></button>`;
   $('oTiles').innerHTML =
-    tile('audit:fail', sum(byEnv, fails), 'Failed checks', 'bad') +
+    tile('audit:fail', sum(byEnv, fails), repeats ? `Failed checks (${repeats} Defender repeats counted once)` : 'Failed checks', 'bad') +
     tile('audit:fail', sum(byEnv, t => t.High), 'High severity fails', 'bad') +
     tile('audit:review', sum(byEnv, t => t.review), 'Need review', 'warn') +
     tile('suspect', allSuspects().length, 'Suspected resources') +
@@ -294,7 +301,7 @@ function renderOverview() {
 
   // Fix first: severity, then how many environments fail, then how many resources are flagged.
   const top = data.checks.map(c => {
-    const bad = envs.filter(e => c.results[e].status === 'fail');
+    const bad = envs.filter(e => c.results[e].status === 'fail' && !repeat(c, e));
     return { c, bad, flagged: bad.reduce((a, e) => a + c.results[e].items.filter(i => i.bad).length, 0) };
   }).filter(x => x.bad.length)
     .sort((a, b) => sevRank(a.c.severity) - sevRank(b.c.severity) || b.bad.length - a.bad.length || b.flagged - a.flagged)
@@ -424,7 +431,9 @@ function renderAudit() {
     const g = c.category + ' · ' + c.resource; // sheet columns B and C
     if (g !== group) { group = g; html += `<tr class="group"><td colspan="${envs.length + 1}">${esc(group)}</td></tr>`; }
     const sev = c.severity && c.severity !== 'None' ? `<span class="badge ${esc(c.severity)}">${esc(c.severity)}</span>` : '';
-    html += `<tr data-c="${esc(c.id)}"><td>${sev}${esc(c.question)}</td>${envs.map(e => {
+    const twin = c.sameAs && data.checks.find(x => x.id === c.sameAs); // sheet check reporting the same problem
+    const note = twin ? `<div class="muted">same problem as: ${esc(twin.question)} — counted once in Overview</div>` : '';
+    html += `<tr data-c="${esc(c.id)}"><td>${sev}${esc(c.question)}${note}</td>${envs.map(e => {
       const r = c.results[e], key = c.id + '|' + e;
       return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status}</span>${esc(r.answer)}</td>`;
     }).join('')}</tr>`;
