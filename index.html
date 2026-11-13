@@ -157,7 +157,7 @@ function fail(e) { $('meta').textContent = 'failed'; $('err').innerHTML = `<div 
 
 // ---------- selection ----------
 let rgList = [], picked = new Set(), data = null;
-const MAX_PICK = 20; // same as MAX_RGS in server.js
+const MAX_PICK = 100; // most groups auto-select will pick; same as MAX_RGS in server.js. "Select all" has no limit.
 
 async function init() {
   try {
@@ -206,7 +206,7 @@ function renderPick() {
     ? '<span class="hint">Pick a subscription, then the resource groups to audit (one per environment).</span>'
     : `<span class="hint">Resource groups:</span><button data-act="all">Select all</button><button data-act="none">Deselect all</button>` +
       (picked.size ? '' : '<b class="hint" style="color:var(--warn)">Select resource groups first, then Run audit.</b>') +
-      (rgList.length > MAX_PICK ? `<span class="hint">Select all takes the first ${MAX_PICK} (limit).</span>` : '') + rgList.map(r =>
+      rgList.map(r =>
         `<label class="rg ${picked.has(r.name) ? 'on' : ''}"><input type="checkbox" value="${esc(r.name)}" ${picked.has(r.name) ? 'checked' : ''}>${esc(r.name)} <small>${r.count}</small></label>`).join('');
   $('run').disabled = $('refresh').disabled = !picked.size;
 }
@@ -218,7 +218,9 @@ async function run(refresh) {
     const sub = $('sub').value, rgs = [...picked];
     save('audit.sel', { sub, rgs });      // last subscription used
     save('audit.rgs.' + sub, rgs);        // selection per subscription
-    data = await api(`/api/audit?sub=${encodeURIComponent(sub)}&rgs=${rgs.map(encodeURIComponent).join(',')}${refresh ? '&refresh=1' : ''}`);
+    // Every group ticked: ask for "all" instead of sending a very long list of names.
+    const which = rgs.length === rgList.length ? 'all=1' : 'rgs=' + rgs.map(encodeURIComponent).join(',');
+    data = await api(`/api/audit?sub=${encodeURIComponent(sub)}&${which}${refresh ? '&refresh=1' : ''}`);
     $('meta').textContent = `data from ${new Date(data.fetchedAt).toLocaleTimeString()} · ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
     cost = null; costErr = ''; usage = null; usageErr = '';
@@ -232,7 +234,7 @@ $('sub').onchange = () => loadRgs();
 $('pick').onchange = e => { e.target.checked ? picked.add(e.target.value) : picked.delete(e.target.value); renderPick(); };
 $('pick').onclick = e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
-  picked = new Set(b.dataset.act === 'all' ? rgList.slice(0, MAX_PICK).map(r => r.name) : []);
+  picked = new Set(b.dataset.act === 'all' ? rgList.map(r => r.name) : []);
   renderPick();
 };
 $('run').onclick = () => run(false);
@@ -428,7 +430,8 @@ function renderAudit() {
   const shown = data.checks.filter(c => aState.status === 'all' || envs.some(e => c.results[e].status === aState.status));
   let html = `<table><tr><th>question</th>${data.envs.map(e => `<th title="${esc(e.rg)}">${esc(e.key)}</th>`).join('')}</tr>`, group = null;
   for (const c of shown) {
-    const g = c.category + ' · ' + c.resource; // sheet columns B and C
+    // sheet columns B and C; column A too when it is not "Security" (e.g. Optimizations)
+    const g = (c.parameter !== 'Security' ? c.parameter + ' · ' : '') + c.category + ' · ' + c.resource;
     if (g !== group) { group = g; html += `<tr class="group"><td colspan="${envs.length + 1}">${esc(group)}</td></tr>`; }
     const sev = c.severity && c.severity !== 'None' ? `<span class="badge ${esc(c.severity)}">${esc(c.severity)}</span>` : '';
     const twin = c.sameAs && data.checks.find(x => x.id === c.sameAs); // sheet check reporting the same problem

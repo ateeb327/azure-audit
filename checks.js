@@ -100,6 +100,32 @@ const DB = { parameter: 'Security', category: 'Databases', resource: 'Postgres /
 const ST = { parameter: 'Security', category: 'Storage Accounts', resource: 'Blob Storage' };
 const VM = { parameter: 'Security', category: 'Compute', resource: 'Jump Servers' };
 const AUTH = { parameter: 'Security', category: 'AuthN and AuthZ', resource: 'Container Apps' };
+const OPT = { parameter: 'Optimizations', category: 'Compute', resource: 'Container Apps' };
+
+// Secret NAMES that look database-related. Values are never read.
+const DB_NAME = /(db|database|sql|postgres|pg[-_]|conn(ection)?[-_]?str)/i;
+
+// Sizing facts for one group of container apps (frontend or backend). No pass/fail:
+// whether a size is "optimized" needs a human, so the status is always "review".
+const sizeCheck = (id, question, roles) => ({
+  id, ...OPT, question,
+  run(c) {
+    const apps = c.apps.filter((a) => roles.includes(appRole(a.name)));
+    if (!apps.length) return res('na', 'No such container apps.');
+    let alwaysOn = 0;
+    const items = apps.map((a) => {
+      const t = a.properties?.template || {}, scale = t.scale || {};
+      const boxes = t.containers || [];
+      const cpu = boxes.reduce((s, k) => s + (Number(k.resources?.cpu) || 0), 0);
+      const mem = boxes.map((k) => k.resources?.memory).filter(Boolean).join(' + ') || '?';
+      if (scale.minReplicas > 0) alwaysOn++;
+      return { name: a.name, id: a.id, bad: false,
+        detail: `${cpu} CPU, ${mem} memory, replicas ${scale.minReplicas ?? '0 (default)'} to ${scale.maxReplicas ?? '10 (default)'}` +
+          (appRole(a.name) === 'unclassified' ? ' — unclassified by name' : '') };
+    });
+    return res('review', `${n(items.length, 'app')}, ${alwaysOn} always on (minimum replicas above 0). Judge the sizes.`, items);
+  },
+});
 
 const CHECKS = [
   {
@@ -474,6 +500,31 @@ const CHECKS = [
     },
   },
 
+  {
+    id: 'ca-tls', parameter: 'Security', category: 'Compute', resource: 'Container Apps',
+    question: 'All inter-container traffic uses TLS ?',
+    run(c) {
+      if (!c.apps.length) return res('na', 'No container apps.');
+      let peerOff = 0;
+      const items = c.apps.map((a) => {
+        const p = a.properties || {}, ing = p.configuration?.ingress;
+        const env = c.all.appEnvs.get(lower(p.managedEnvironmentId || p.environmentId));
+        // App-to-app encryption inside the environment (off unless switched on).
+        const peer = env?.properties?.peerTrafficConfiguration?.encryption?.enabled === true;
+        if (!peer) peerOff++;
+        const insecure = ing?.allowInsecure === true;
+        const tcp = lower(ing?.transport) === 'tcp';
+        return { name: a.name, id: a.id, bad: insecure,
+          detail: (!ing ? 'no ingress' : tcp ? 'TCP ingress (TLS is up to the app)' : `HTTP ingress, plain HTTP ${insecure ? 'accepted' : 'redirected to HTTPS'}`) +
+            `; app-to-app encryption in the environment ${peer ? 'on' : 'off'}` };
+      });
+      const bad = badCount(items);
+      if (bad) return res('fail', `${bad} of ${items.length} container apps accept plain HTTP.`, items);
+      return peerOff ? res('review', `No app accepts plain HTTP. App-to-app encryption is off in the environment for ${n(peerOff, 'app')}.`, items)
+                     : res('pass', 'No app accepts plain HTTP and app-to-app encryption is on.', items);
+    },
+  },
+
   // ---------- Compute: jump servers ----------
   {
     id: 'vm-list', ...VM,
@@ -560,6 +611,34 @@ const CHECKS = [
     },
   },
 
+  {
+    id: 'db-creds', parameter: 'Security', category: 'AuthN and AuthZ', resource: 'Databases',
+    question: "Where are Database's Creds Stored?",
+    run(c) {
+      if (!c.apps.length) return res('na', 'No container apps.');
+      // Looks at secret NAMES only. A secret is either a Key Vault reference or stored inside the app.
+      let total = 0, stored = 0, dbStored = 0;
+      const items = c.apps.map((a) => {
+        const secrets = a.properties?.configuration?.secrets || [];
+        const inApp = secrets.filter((s) => !s.keyVaultUrl);
+        const dbInApp = inApp.filter((s) => DB_NAME.test(s.name)).map((s) => s.name);
+        const dbInKv = secrets.filter((s) => s.keyVaultUrl && DB_NAME.test(s.name)).length;
+        total += secrets.length; stored += inApp.length; dbStored += dbInApp.length;
+        return { name: a.name, id: a.id, bad: inApp.length > 0,
+          // Key Vault count is shown only when there is one: "0 from Key Vault" misleads,
+          // because credentials the code reads from Key Vault at runtime are not visible here.
+          detail: `${n(inApp.length, 'secret')} stored in the app` +
+            (secrets.length > inApp.length ? `, ${secrets.length - inApp.length} from Key Vault` : '') +
+            (dbInKv ? `; ${dbInKv} database-like from Key Vault` : '') +
+            (dbInApp.length ? `; database-like stored in the app: ${dbInApp.join(', ')}` : '') };
+      });
+      const bad = badCount(items);
+      if (!total) return res('info', 'No container app has secrets.', items);
+      return bad ? res('review', `${stored} of ${total} app secrets are stored inside the app (${bad} of ${items.length} apps). ${dbStored} have a database-like name (name check only).`, items)
+                 : res('pass', `All ${total} app secrets are Key Vault references.`, items);
+    },
+  },
+
   // ---------- Key Vault ----------
   {
     id: 'kv-firewall', parameter: 'Security', category: 'Network Exposure & Segmentation', resource: 'Key Vault',
@@ -591,6 +670,10 @@ const CHECKS = [
                  : res('pass', 'Every key vault uses RBAC.', items);
     },
   },
+
+  // ---------- Optimizations ----------
+  sizeCheck('ca-size-frontend', 'All Frontend Apps using the Optimized resources?', ['frontend']),
+  sizeCheck('ca-size-backend', 'All Backend Apps using Optimized resource ?', ['backend', 'unclassified']),
 ];
 
 // How bad a failed check is. Used by the Overview tab to rank and colour findings.
@@ -600,7 +683,7 @@ const CHECKS = [
 //   Low    - clutter or hygiene
 // Checks not listed only report facts and get 'None'.
 const CHECK_SEVERITY = {
-  High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall'],
+  High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall', 'ca-tls'],
   Medium: ['storage-identity', 'storage-pe', 'ca-identity', 'kv-rbac', 'nsg-scope', 'nsg-flow-logs', 'pe-network-policies',
     'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints'],
   Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet'],

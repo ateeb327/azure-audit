@@ -25,7 +25,7 @@ const { USAGE_RULES, judge, idInfo } = require('./usage');
 
 const PORT = Number(process.env.PORT) || 4173;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
-const MAX_RGS = 20; // one table column per resource group; more than this is unreadable
+const MAX_RGS = 100; // limit for a hand-picked list (keeps the URL short). "all=1" has no limit.
 
 const ARG_URL =
   'https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01';
@@ -280,9 +280,11 @@ async function validSub(sub) {
 async function audit(params) {
   const t0 = Date.now();
   const sub = await validSub(params.get('sub'));
-  const asked = (params.get('rgs') || '').split(',').filter(Boolean);
-  if (!asked.length || asked.length > MAX_RGS) throw new BadRequest(`pick 1 to ${MAX_RGS} resource groups`);
   const known = new Map((await listRgs(sub)).map((r) => [lower(r.name), r.name]));
+  // all=1: every resource group of the subscription. No names in the URL, so no length limit.
+  const all = params.has('all');
+  const asked = all ? [...known.values()] : (params.get('rgs') || '').split(',').filter(Boolean);
+  if (!asked.length || (!all && asked.length > MAX_RGS)) throw new BadRequest(`pick 1 to ${MAX_RGS} resource groups, or select all`);
   const rgs = [...new Set(asked.map((r) => {
     if (!known.has(lower(r))) throw new BadRequest('unknown resource group: ' + r.slice(0, 90));
     return known.get(lower(r));
