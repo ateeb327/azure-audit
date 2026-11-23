@@ -40,6 +40,10 @@ const Q = {
   extra: `resources | where type in~ (${SUSPECT_TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, managedBy, properties`,
   // Defender for Cloud: one row per assessed resource per recommendation.
   defender: `securityresources | where type =~ 'microsoft.security/assessments' | project resourceGroup, key = name, title = tostring(properties.displayName), severity = tostring(properties.metadata.severity), status = tostring(properties.status.code), since = tostring(properties.status.statusChangeDate), resourceId = tostring(properties.resourceDetails.Id), resourceName = tostring(properties.resourceDetails.ResourceName)`,
+  // Who holds which role where. Gives ids and types (user, group, service), not people's names.
+  roles: `authorizationresources | where type =~ 'microsoft.authorization/roleassignments' | project scope = tostring(properties.scope), principalId = tostring(properties.principalId), principalType = tostring(properties.principalType), roleDefinitionId = tostring(properties.roleDefinitionId), createdOn = tostring(properties.createdOn)`,
+  // Role id -> role name. Built-in roles live at tenant level, so this one runs without a subscription scope.
+  roleDefs: `authorizationresources | where type =~ 'microsoft.authorization/roledefinitions' | project id, roleName = tostring(properties.roleName)`,
   // Every resource, light columns: input for the compare tab.
   all: `resources | project id, name, type, resourceGroup, location, kind, sku, tags`,
 };
@@ -121,14 +125,28 @@ const listRgs = (sub, refresh) =>
     return rgs.map((r) => ({ name: r.name, count: byRg[lower(r.name)] || 0 })).sort((a, b) => a.name.localeCompare(b.name));
   }, refresh);
 
+// Role names change rarely: one fetch per hour for all subscriptions.
+const listRoleNames = () =>
+  cached('roledefs', async () => new Map((await arg(Q.roleDefs)).map((d) => [lower(d.id).split('/').pop(), d.roleName])), false, 60 * 60 * 1000);
+
+// Role assignments of one subscription, with the role id replaced by its name.
+async function loadRoles(sub) {
+  const [rows, names] = await Promise.all([arg(Q.roles, [sub]), listRoleNames()]);
+  return rows.map((r) => {
+    const guid = lower(r.roleDefinitionId).split('/').pop();
+    return { scope: r.scope, principalId: r.principalId, principalType: r.principalType, role: names.get(guid) || 'role ' + guid, createdOn: r.createdOn };
+  });
+}
+
 const fetchSub = (sub, refresh) =>
   cached('data:' + sub, async () => {
-    // Defender needs its own read permission. If it fails, the rest of the audit still runs.
-    const [net, all, extra, defender] = await Promise.all([
+    // Defender and role assignments need their own read permission. If one fails, the rest of the audit still runs.
+    const [net, all, extra, defender, roles] = await Promise.all([
       arg(Q.net, [sub]), arg(Q.all, [sub]), arg(Q.extra, [sub]),
       arg(Q.defender, [sub]).catch((e) => ({ error: e.message })),
+      loadRoles(sub).catch((e) => ({ error: e.message })),
     ]);
-    return { net, all, extra, defender, fetchedAt: new Date().toISOString() };
+    return { net, all, extra, defender, roles, fetchedAt: new Date().toISOString() };
   }, refresh);
 
 // ---- Cost Management: actual cost of the last 30 days, grouped by one dimension ----
@@ -295,7 +313,10 @@ async function audit(params) {
   const wanted = new Set(rgs.map(lower));
   return {
     envs,
-    checks: [...runChecks(data.net, envs), ...defenderRows(data.defender, envs)],
+    checks: [
+      ...runChecks(data.net, envs, { sub, roles: data.roles, allIds: data.all.map((r) => lower(r.id)) }),
+      ...defenderRows(data.defender, envs),
+    ],
     suspects: findSuspects([...data.net, ...data.extra]), // whole subscription
     rows: data.all.filter((r) => wanted.has(lower(r.resourceGroup))),
     fetchedAt: data.fetchedAt,

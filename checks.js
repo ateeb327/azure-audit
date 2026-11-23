@@ -1,7 +1,7 @@
 // Check catalog. One entry per question in the audit sheet.
 // Blocks covered: Networks / Connectivity, Databases, Storage Accounts, Compute, AuthN and AuthZ, Key Vault.
-// Not covered (need APIs other than Resource Graph): diagnostic settings, SQL auditing,
-// encryption details, role assignments, usage metrics.
+// Also: role assignments (who holds which role where) and container app sizing.
+// Not covered (need APIs other than Resource Graph): diagnostic settings, SQL auditing, encryption details.
 //
 // Each check gets a context for ONE environment (= one resource group) and returns:
 //   { status, answer, items:[{ name, id, detail, bad }] }
@@ -94,6 +94,22 @@ const appRole = (name) => (/api|backend/i.test(name) ? 'backend' : /front/i.test
 const SECRET_NAME = /(secret|password|passwd|pwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|conn(ection)?[_-]?str|_key$)/i;
 
 const NO_NSG_OK = new Set(['gatewaysubnet', 'azurebastionsubnet', 'azurefirewallsubnet', 'azurefirewallmanagementsubnet']);
+
+// ---- role assignments ----
+// Roles that let the holder change almost anything, or hand out access.
+const BROAD = /^(owner|contributor|user access administrator|role based access control administrator)$/i;
+// A role given above the subscription (management group, root) reaches everything below it.
+const inheritedScope = (s) => s === '/' || s.startsWith('/providers/microsoft.management');
+const scopeLevel = (s) =>
+  inheritedScope(s) ? 'management group'
+    : /^\/subscriptions\/[^/]+$/.test(s) ? 'subscription'
+    : /^\/subscriptions\/[^/]+\/resourcegroups\/[^/]+$/.test(s) ? 'resource group'
+    : 'resource';
+const scopeText = (s) => {
+  const level = scopeLevel(s);
+  return level === 'resource' ? `resource ${last(s)}` : level === 'resource group' ? `resource group ${last(s)}` : `whole ${level}`;
+};
+const roleError = (c) => (c.all.rolesError ? res('error', 'Could not read role assignments: ' + c.all.rolesError) : null);
 
 const NET = { parameter: 'Security', category: 'Networks / Connectivity' };
 const DB = { parameter: 'Security', category: 'Databases', resource: 'Postgres / SQL' };
@@ -525,6 +541,28 @@ const CHECKS = [
     },
   },
 
+  {
+    id: 'ca-identity-roles', parameter: 'Security', category: 'Compute', resource: 'Container Apps',
+    question: 'Managed identities using correct permissions?',
+    run(c) {
+      const err = roleError(c);
+      if (err) return err;
+      if (!c.apps.length) return res('na', 'No container apps.');
+      const items = c.apps.map((a) => {
+        const principals = new Set([a.identity?.principalId, ...Object.values(a.identity?.userAssignedIdentities || {}).map((u) => u?.principalId)].filter(Boolean));
+        const roles = c.all.roles.filter((r) => principals.has(r.principalId));
+        // Too wide: a role that can change anything, or any role that reaches the whole subscription.
+        const wide = roles.filter((r) => BROAD.test(r.role) || scopeLevel(r.scope) !== 'resource' && scopeLevel(r.scope) !== 'resource group');
+        return { name: a.name, id: a.id, bad: wide.length > 0,
+          detail: !principals.size ? 'no managed identity' : !roles.length ? 'identity holds no role'
+            : roles.map((r) => `${r.role} on ${scopeText(r.scope)}`).join('; ') };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} container apps hold a broad role or a subscription-wide role.`, items)
+                 : res('review', 'No app identity holds a broad or subscription-wide role. Confirm each role is needed.', items);
+    },
+  },
+
   // ---------- Compute: jump servers ----------
   {
     id: 'vm-list', ...VM,
@@ -568,6 +606,58 @@ const CHECKS = [
       const bad = badCount(items);
       return bad ? res('fail', `${bad} of ${items.length} VMs have ports open to any source or no NSG.`, items)
                  : res('pass', 'No VM port is open to any source.', items);
+    },
+  },
+
+  {
+    id: 'vm-access', ...VM,
+    question: 'Who has access to jump server ?',
+    run(c) {
+      const err = roleError(c);
+      if (err) return err;
+      if (!c.vms.length) return res('na', 'No VMs.');
+      // Everyone with a role that reaches the VM: on the VM itself, its resource group, or above.
+      // This is Azure access (manage, start, reset). Who can log in over the network is in "Which ports are Open?".
+      const items = c.vms.flatMap((vm) => c.all.covering(vm.id).map((r) => ({
+        name: `${vm.name}: ${c.all.who(r)}`, id: vm.id, bad: BROAD.test(r.role),
+        detail: `${r.role}, given on the ${scopeText(r.scope)}` })));
+      const count = (type) => new Set(items.length ? c.vms.flatMap((vm) => c.all.covering(vm.id)).filter((r) => r.principalType === type).map((r) => r.principalId) : []).size;
+      return res('review', `${n(items.length, 'role assignment')} reach ${n(c.vms.length, 'VM')}: ${n(count('User'), 'user')}, ${n(count('Group'), 'group')}, ${n(count('ServicePrincipal'), 'service')}. Names are not available, only ids.`, items);
+    },
+  },
+
+  // ---------- IAM / roles ----------
+  {
+    id: 'iam-unused', parameter: 'Security', category: 'Compute', resource: 'IAM/Roles',
+    question: 'Unused role assignments Cleanup?',
+    run(c) {
+      const err = roleError(c);
+      if (err) return err;
+      // Only one kind of "unused" can be read from Azure: a role on a resource that no longer exists.
+      // Whether a role that still points somewhere is ever used cannot be read.
+      const onResources = c.all.roles.filter((r) => r.scope.startsWith(c.rgId + '/providers/'));
+      const items = onResources
+        .filter((r) => !c.all.exists.has(r.scope.split('/').slice(0, 9).join('/'))) // the top-level resource of the scope
+        .map((r) => ({ name: c.all.who(r), id: r.scope, bad: true, detail: `${r.role} on ${scopeText(r.scope)}, which no longer exists` }));
+      return items.length ? res('fail', `${n(items.length, 'role assignment')} point at a resource that no longer exists.`, items)
+                          : res('info', `No role points at a deleted resource (${onResources.length} checked). Whether a role is still used cannot be read from Azure.`);
+    },
+  },
+  {
+    id: 'iam-least-privilege', parameter: 'Security', category: 'Permissions / Roles', resource: 'IAM/Roles',
+    question: 'Principle of Least privilege ?',
+    run(c) {
+      const err = roleError(c);
+      if (err) return err;
+      // Broad roles that reach this resource group, given here or inherited from above.
+      // Rule (a judgment call): broad roles belong to groups, not to single users.
+      const items = c.all.covering(c.rgId).filter((r) => BROAD.test(r.role)).map((r) => ({
+        name: c.all.who(r), id: r.scope, bad: r.principalType === 'User',
+        detail: `${r.role}, ${scopeLevel(r.scope) === 'resource group' ? 'given on this resource group' : 'inherited from the ' + scopeText(r.scope)}` }));
+      const bad = badCount(items);
+      if (bad) return res('fail', `${n(bad, 'user')} hold Owner, Contributor or access-admin directly, not through a group. ${n(items.length, 'broad role')} reach this group in total.`, items);
+      return items.length ? res('review', `${n(items.length, 'broad role')} reach this group, none given to a single user. Confirm each is needed.`, items)
+                          : res('pass', 'No broad role reaches this resource group.');
     },
   },
 
@@ -683,15 +773,17 @@ const CHECKS = [
 //   Low    - clutter or hygiene
 // Checks not listed only report facts and get 'None'.
 const CHECK_SEVERITY = {
-  High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall', 'ca-tls'],
+  High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall', 'ca-tls',
+    'ca-identity-roles', 'iam-least-privilege'],
   Medium: ['storage-identity', 'storage-pe', 'ca-identity', 'kv-rbac', 'nsg-scope', 'nsg-flow-logs', 'pe-network-policies',
     'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints'],
-  Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet'],
+  Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet', 'iam-unused'],
 };
 const severityOf = (id) => Object.keys(CHECK_SEVERITY).find((s) => CHECK_SEVERITY[s].includes(id)) || 'None';
 
 // rows: network resources of the whole subscription. envs: [{ key, rg }].
-function runChecks(rows, envs) {
+// extra: { sub, roles, allIds } - role assignments (or { error }), and the ids of every resource in the subscription.
+function runChecks(rows, envs, extra = {}) {
   const ofType = (t) => rows.filter((r) => lower(r.type) === t);
   const flowTargets = new Set(
     ofType('microsoft.network/networkwatchers/flowlogs').filter((f) => f.properties?.enabled).map((f) => lower(f.properties.targetResourceId))
@@ -704,6 +796,22 @@ function runChecks(rows, envs) {
     appEnvs: byId('microsoft.app/managedenvironments'),
     subnets: new Map(ofType('microsoft.network/virtualnetworks').flatMap((v) => (v.properties?.subnets || []).map((s) => [lower(s.id), s]))),
   };
+  // Role assignments. Scopes are lowercased once, so they can be compared with lowercased ids.
+  const roles = Array.isArray(extra.roles) ? extra.roles.map((r) => ({ ...r, scope: lower(r.scope) })) : [];
+  const identityOf = new Map(); // principal id -> name of the resource whose managed identity it is
+  for (const r of rows) {
+    if (r.identity?.principalId) identityOf.set(r.identity.principalId, r.name);
+    for (const [id, u] of Object.entries(r.identity?.userAssignedIdentities || {})) if (u?.principalId) identityOf.set(u.principalId, last(id));
+  }
+  Object.assign(all, {
+    roles,
+    rolesError: extra.roles?.error || '',
+    exists: new Set(extra.allIds || []),
+    // Assignments that reach a resource: given on it, on something above it, or inherited from a management group.
+    covering: (id) => { const k = lower(id); return roles.filter((r) => inheritedScope(r.scope) || k === r.scope || k.startsWith(r.scope + '/')); },
+    // Azure gives an id and a type, not a name. A managed identity is shown by the resource it belongs to.
+    who: (r) => (identityOf.has(r.principalId) ? `identity of ${identityOf.get(r.principalId)}` : `${r.principalType} ${String(r.principalId).slice(0, 8)}…`),
+  });
   const ctx = {};
   for (const env of envs) {
     const here = (t) => ofType(t).filter((r) => lower(r.resourceGroup) === lower(env.rg));
@@ -721,6 +829,7 @@ function runChecks(rows, envs) {
       apps: here('microsoft.app/containerapps'),
       vms: here('microsoft.compute/virtualmachines'),
       kvs: here('microsoft.keyvault/vaults'),
+      rgId: lower(`/subscriptions/${extra.sub || ''}/resourcegroups/${env.rg}`),
       all,
       flowTargets,
     };
