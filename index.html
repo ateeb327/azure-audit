@@ -60,7 +60,7 @@
   .badge.fail, .badge.error, .badge.bad { color:var(--bad); background:var(--bad-bg); }
   .badge.review, .badge.warn { color:var(--warn); background:var(--warn-bg); }
   .badge.pass, .badge.ok { color:var(--ok); background:var(--ok-bg); }
-  .badge.info, .badge.na { color:var(--muted); background:var(--bg); }
+  .badge.info, .badge.na, .badge.loading { color:var(--muted); background:var(--bg); }
   .badge.High { color:#fff; background:var(--sev-high); }
   .badge.Medium { color:#0b0b0b; background:var(--sev-med); }
   .badge.Low { color:var(--sev-on); background:var(--sev-low); }
@@ -227,7 +227,25 @@ async function run(refresh) {
     buildCompare(data);
     renderOverview(); renderAudit(); renderSuspects(); renderCompare();
     loadCost(sub, refresh); // slow (3-5 s), so not awaited: the audit shows first, cost fills in after
+    loadDb(sub, which, refresh); // same: database settings rows show "loading" until this answers
   } catch (e) { fail(e); }
+}
+
+// From /api/dbsettings: auditing, encryption, query insights, SQL sizing, unused storage (rules in dbsettings.js).
+// Each needs its own Azure calls, so the audit arrives with placeholder rows (pending) that are swapped here.
+async function loadDb(sub, which, refresh) {
+  const at = data;
+  let rows;
+  try {
+    rows = (await api(`/api/dbsettings?sub=${encodeURIComponent(sub)}&${which}${refresh ? '&refresh=1' : ''}`)).checks;
+  } catch (e) {
+    rows = at.checks.filter(c => c.pending).map(c => ({ ...c, pending:false,
+      results: Object.fromEntries(at.envs.map(env => [env.key, { status:'error', answer:'Could not read database settings: ' + e.message, items:[] }])) }));
+  }
+  if (data !== at) return; // a newer audit (or another subscription) replaced this one
+  const byId = new Map(rows.map(c => [c.id, c]));
+  data.checks = data.checks.map(c => byId.get(c.id) || c);
+  renderOverview(); renderAudit();
 }
 
 $('sub').onchange = () => loadRgs();

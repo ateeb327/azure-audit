@@ -4,7 +4,9 @@
 //   - Two Azure endpoints are called, both query-only (POST, but nothing is written):
 //       Resource Graph   - what exists and how it is configured
 //       Cost Management  - what it cost in the last 30 days
-//     plus one GET: Azure Monitor metrics - whether the costly resources were used at all
+//     plus GETs: Azure Monitor metrics - whether resources were used at all
+//                database settings  - auditing, encryption, diagnostic settings, Postgres parameters
+//     Every GET path is built from a resource id that came from Resource Graph, never from the browser.
 //   - Every KQL string is a constant in Q below. Browser input never enters KQL.
 //     The subscription id goes into the request's `subscriptions` scope field,
 //     resource group names are only used to filter rows in memory.
@@ -22,6 +24,7 @@ const { exec } = require('child_process');
 const { TYPES, runChecks, defenderRows } = require('./checks');
 const { SUSPECT_TYPES, findSuspects } = require('./suspects');
 const { USAGE_RULES, judge, idInfo } = require('./usage');
+const { PG_SETTINGS, STORAGE_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows } = require('./dbsettings');
 
 const PORT = Number(process.env.PORT) || 4173;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
@@ -44,6 +47,8 @@ const Q = {
   roles: `authorizationresources | where type =~ 'microsoft.authorization/roleassignments' | project scope = tostring(properties.scope), principalId = tostring(properties.principalId), principalType = tostring(properties.principalType), roleDefinitionId = tostring(properties.roleDefinitionId), createdOn = tostring(properties.createdOn)`,
   // Role id -> role name. Built-in roles live at tenant level, so this one runs without a subscription scope.
   roleDefs: `authorizationresources | where type =~ 'microsoft.authorization/roledefinitions' | project id, roleName = tostring(properties.roleName)`,
+  // SQL databases, for the database settings checks. "master" is Azure's own system database.
+  sqlDbs: `resources | where type =~ 'microsoft.sql/servers/databases' | where name !~ 'master' | project id, name, type, resourceGroup, sku, properties`,
   // Every resource, light columns: input for the compare tab.
   all: `resources | project id, name, type, resourceGroup, location, kind, sku, tags`,
 };
@@ -275,6 +280,60 @@ const fetchUsage = (sub, refresh) =>
     return { days: COST_DAYS, minCost: USAGE_MIN_COST, currency: cost.currency, items: items.filter(Boolean), fetchedAt: new Date().toISOString() };
   }, refresh, COST_TTL);
 
+// ---- Database settings: one GET per setting, rules in dbsettings.js ----
+// About 5 calls per database and 1 per storage account, so it has its own route and loads after the audit.
+// A failed call becomes { error } on that one fact; the other facts still count.
+const SQL_API = 'api-version=2021-11-01';
+const DIAG_API = 'api-version=2021-05-01-preview';
+const PG_API = 'api-version=2022-12-01';
+const DB_PARALLEL = 4; // resources at a time; each resource runs its own few calls in parallel
+
+// GET one Azure resource path. path = a Resource Graph id plus a fixed suffix.
+async function armGet(path) {
+  const bearer = await getToken();
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(COST_HOST + encodeURI(path.slice(1)), { headers: { Authorization: 'Bearer ' + bearer } });
+    const text = await res.text();
+    if (res.status === 429 && attempt < 2) {
+      await new Promise((r) => setTimeout(r, Math.min(Number(res.headers.get('retry-after')) || 5, 20) * 1000));
+      continue;
+    }
+    let j = {};
+    try { j = JSON.parse(text); } catch {}
+    return res.ok ? j : { error: `HTTP ${res.status} ${j.error?.code || ''}`.trim() };
+  }
+}
+const safely = (p) => p.then((v) => v || { error: 'not found' }, (e) => ({ error: e.message }));
+
+const fetchDbSettings = (sub, rgs, refresh) =>
+  cached('db:' + sub + ':' + rgs.map(lower).sort().join(','), async () => {
+    const [data, dbs] = await Promise.all([fetchSub(sub), arg(Q.sqlDbs, [sub])]);
+    const wanted = new Set(rgs.map(lower));
+    const here = (rows, type) => rows.filter((r) => lower(r.type) === type && wanted.has(lower(r.resourceGroup)));
+    const sqlDbs = here(dbs, 'microsoft.sql/servers/databases');
+    // Server auditing applies to all its databases: read it once per server.
+    const servers = [...new Set(sqlDbs.map((d) => d.id.split('/databases/')[0]))];
+    const serverAudit = new Map(await pool(servers, DB_PARALLEL, async (id) => [lower(id), await safely(armGet(`${id}/auditingSettings/default?${SQL_API}`))]));
+    const diag = (id) => safely(armGet(`${id}/providers/Microsoft.Insights/diagnosticSettings?${DIAG_API}`));
+    const metrics = (id, names) => safely(metricsOf(id, names));
+    const [sqlFacts, pgFacts, stFacts] = await Promise.all([
+      pool(sqlDbs, DB_PARALLEL, async (r) => {
+        const [dbAudit, tde, d, m] = await Promise.all([
+          safely(armGet(`${r.id}/auditingSettings/default?${SQL_API}`)),
+          safely(armGet(`${r.id}/transparentDataEncryption/current?${SQL_API}`)),
+          diag(r.id), metrics(r.id, sqlMetrics(r)),
+        ]);
+        return { r, serverAudit: serverAudit.get(lower(r.id.split('/databases/')[0])), dbAudit, tde, diag: d, metrics: m };
+      }),
+      pool(here(data.net, 'microsoft.dbforpostgresql/flexibleservers'), DB_PARALLEL, async (r) => {
+        const [d, ...values] = await Promise.all([diag(r.id), ...PG_SETTINGS.map((name) => safely(armGet(`${r.id}/configurations/${name}?${PG_API}`)))]);
+        return { r, diag: d, config: Object.fromEntries(PG_SETTINGS.map((name, i) => [name, values[i]])) };
+      }),
+      pool(here(data.net, 'microsoft.storage/storageaccounts'), DB_PARALLEL, async (r) => ({ r, metrics: await metrics(r.id, STORAGE_METRICS) })),
+    ]);
+    return { sqlDbs: sqlFacts, pgs: pgFacts, storages: stFacts, fetchedAt: new Date().toISOString() };
+  }, refresh, COST_TTL);
+
 // Short column label per resource group: dev / stg / prod when the name says so, else the name.
 function makeEnvs(rgs) {
   const guess = (rg) => {
@@ -295,26 +354,32 @@ async function validSub(sub) {
   return lower(sub);
 }
 
-async function audit(params) {
-  const t0 = Date.now();
-  const sub = await validSub(params.get('sub'));
+// The resource groups asked for, each checked against the list fetched from Azure.
+async function pickRgs(sub, params) {
   const known = new Map((await listRgs(sub)).map((r) => [lower(r.name), r.name]));
   // all=1: every resource group of the subscription. No names in the URL, so no length limit.
   const all = params.has('all');
   const asked = all ? [...known.values()] : (params.get('rgs') || '').split(',').filter(Boolean);
   if (!asked.length || (!all && asked.length > MAX_RGS)) throw new BadRequest(`pick 1 to ${MAX_RGS} resource groups, or select all`);
-  const rgs = [...new Set(asked.map((r) => {
+  return [...new Set(asked.map((r) => {
     if (!known.has(lower(r))) throw new BadRequest('unknown resource group: ' + r.slice(0, 90));
     return known.get(lower(r));
   }))];
+}
+
+async function audit(params) {
+  const t0 = Date.now();
+  const sub = await validSub(params.get('sub'));
+  const rgs = await pickRgs(sub, params);
 
   const data = await fetchSub(sub, params.has('refresh'));
   const envs = makeEnvs(rgs);
   const wanted = new Set(rgs.map(lower));
   return {
     envs,
+    // Database settings rows come as "loading" placeholders; the page fills them from /api/dbsettings.
     checks: [
-      ...runChecks(data.net, envs, { sub, roles: data.roles, allIds: data.all.map((r) => lower(r.id)) }),
+      ...placeRows(runChecks(data.net, envs, { sub, roles: data.roles, allIds: data.all.map((r) => lower(r.id)) }), pendingRows(envs)),
       ...defenderRows(data.defender, envs),
     ],
     suspects: findSuspects([...data.net, ...data.extra]), // whole subscription
@@ -330,6 +395,12 @@ const routes = {
   '/api/audit': audit,
   '/api/cost': async (p) => fetchCost(await validSub(p.get('sub')), p.has('refresh')),
   '/api/usage': async (p) => fetchUsage(await validSub(p.get('sub')), p.has('refresh')),
+  '/api/dbsettings': async (p) => {
+    const sub = await validSub(p.get('sub'));
+    const rgs = await pickRgs(sub, p);
+    const facts = await fetchDbSettings(sub, rgs, p.has('refresh'));
+    return { checks: runDbChecks(facts, makeEnvs(rgs)), fetchedAt: facts.fetchedAt };
+  },
 };
 
 const server = http.createServer(async (req, res) => {

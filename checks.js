@@ -1,7 +1,8 @@
 // Check catalog. One entry per question in the audit sheet.
 // Blocks covered: Networks / Connectivity, Databases, Storage Accounts, Compute, AuthN and AuthZ, Key Vault.
 // Also: role assignments (who holds which role where) and container app sizing.
-// Not covered (need APIs other than Resource Graph): diagnostic settings, SQL auditing, encryption details.
+// Questions that need APIs other than Resource Graph (auditing, encryption, diagnostic settings,
+// database sizing, unused storage) live in dbsettings.js.
 //
 // Each check gets a context for ONE environment (= one resource group) and returns:
 //   { status, answer, items:[{ name, id, detail, bad }] }
@@ -774,10 +775,11 @@ const CHECKS = [
 // Checks not listed only report facts and get 'None'.
 const CHECK_SEVERITY = {
   High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall', 'ca-tls',
-    'ca-identity-roles', 'iam-least-privilege'],
+    'ca-identity-roles', 'iam-least-privilege', 'db-encryption'],
   Medium: ['storage-identity', 'storage-pe', 'ca-identity', 'kv-rbac', 'nsg-scope', 'nsg-flow-logs', 'pe-network-policies',
-    'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints'],
-  Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet', 'iam-unused'],
+    'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints', 'db-audit'],
+  Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet', 'iam-unused',
+    'storage-unused', 'pg-query-insights'],
 };
 const severityOf = (id) => Object.keys(CHECK_SEVERITY).find((s) => CHECK_SEVERITY[s].includes(id)) || 'None';
 
@@ -904,4 +906,4 @@ function defenderRows(findings, envs) {
     });
 }
 
-module.exports = { TYPES, runChecks, defenderRows };
+module.exports = { TYPES, runChecks, defenderRows, severityOf };
