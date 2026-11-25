@@ -185,11 +185,11 @@
 
 <main id="overview">
   <div class="bands wide" id="oTiles"></div>
-  <div class="panel wide"><h2>Fix first <span class="muted">— highest severity first, then most groups affected. Click a row to open it in Audit</span></h2><div id="oTop"></div></div>
+  <div class="panel wide"><h2>Fix first <span class="muted">Highest severity first, then most groups affected. Click a row to open it in Audit.</span></h2><div id="oTop"></div></div>
   <div class="panel"><h2>Failed checks per resource group</h2><div id="oEnv"><p class="muted" style="padding:12px">No audit run yet.</p></div></div>
   <div class="panel"><h2>Failed checks per category</h2><div id="oCat"></div></div>
   <div class="panel"><h2 id="oCostTitle">Cost per resource group</h2><div id="oCost"><p class="muted" style="padding:12px">No audit run yet.</p></div></div>
-  <div class="panel"><h2>Costliest resources <span class="muted">— whole subscription</span></h2><div id="oCostTop"></div></div>
+  <div class="panel"><h2>Costliest resources <span class="muted">whole subscription</span></h2><div id="oCostTop"></div></div>
 </main>
 
 <main id="audit" hidden>
@@ -551,7 +551,7 @@ function allSuspects() {
   const real = new Map(rgList.map(r => [r.name.toLowerCase(), r.name]));
   const fromUsage = (usage ? usage.items : []).filter(i => USAGE_ROW[i.state])
     .map(i => ({ rule:'usage-' + i.state, ...USAGE_ROW[i.state], id:i.id, name:i.name, type:i.type,
-      resourceGroup: real.get(i.resourceGroup) || i.resourceGroup, detail:`${i.detail} — last ${usage.days} days` }));
+      resourceGroup: real.get(i.resourceGroup) || i.resourceGroup, detail:`${i.detail}, last ${usage.days} days` }));
   return [...fromUsage, ...data.suspects];
 }
 
@@ -561,7 +561,7 @@ function renderCost() {
   const sel = selectedRgs();
   const real = new Map(rgList.map(r => [r.name.toLowerCase(), r.name])); // cost names are lowercase
   const max = Math.max(1, ...cost.groups.map(g => g.cost));
-  $('oCostTitle').textContent = `Cost per resource group — last ${cost.days} days, ${money(cost.total)} in total`;
+  $('oCostTitle').textContent = `Cost per resource group, last ${cost.days} days, ${money(cost.total)} in total`;
   $('oCost').innerHTML = `<div class="bars">${cost.groups.map(g => {
     const label = !g.name ? '(no resource group)' : real.get(g.name) || g.name + ' (no longer exists)';
     return `<div class="bar-row ${sel.has(g.name) ? 'on' : 'off'}"><span title="${esc(label)}">${esc(label)}</span>
@@ -656,7 +656,7 @@ function renderAudit() {
     if (g !== group) { group = g; html += `<tr class="group"><td colspan="${envs.length + 1}">${h(group)}</td></tr>`; }
     const sev = c.severity && c.severity !== 'None' ? `<span class="badge ${esc(c.severity)}">${esc(c.severity)}</span>` : '';
     const twin = c.sameAs && data.checks.find(x => x.id === c.sameAs); // sheet check reporting the same problem
-    const note = twin ? `<div class="muted">same problem as: ${esc(twin.question)} — counted once in Overview</div>` : '';
+    const note = twin ? `<div class="muted">Same problem as: ${esc(twin.question)}. Counted once in Overview.</div>` : '';
     html += `<tr data-c="${esc(c.id)}"><td>${sev}${h(c.question)}${note}</td>${envs.map(e => {
       const r = c.results[e], key = c.id + '|' + e;
       return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status}</span>${h(r.answer)}` +
@@ -665,8 +665,8 @@ function renderAudit() {
     for (const e of envs) {
       if (!aState.open.has(c.id + '|' + e)) continue;
       const r = c.results[e];
-      html += `<tr class="detail"><td colspan="${envs.length + 1}"><h4>${esc(e)} — ${esc(r.answer)}</h4>${r.items.length
-        ? `<ul class="ev">${r.items.map(i => `<li class="${i.bad ? 'bad' : ''}"><a href="${esc(portal(i.id))}" target="_blank" rel="noopener">${h(i.name)}</a> <span class="muted">— ${h(i.detail)}</span></li>`).join('')}</ul>`
+      html += `<tr class="detail"><td colspan="${envs.length + 1}"><h4>${esc(e)}: ${esc(r.answer)}</h4>${r.items.length
+        ? `<ul class="ev">${r.items.map(i => `<li class="${i.bad ? 'bad' : ''}"><a href="${esc(portal(i.id))}" target="_blank" rel="noopener">${h(i.name)}</a><span class="muted">: ${h(i.detail)}</span></li>`).join('')}</ul>`
         : '<span class="muted">No resources to list.</span>'}</td></tr>`;
     }
   }
@@ -696,60 +696,72 @@ function downloadBlob(blob, name) {
 const fileStem = () => 'azure-audit-' + ($('sub').selectedOptions[0]?.text || 'subscription').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') +
   '-' + new Date().toISOString().slice(0, 10);
 
-// Excel: the audit sheet the way the client workbook looks. One row per question, one column per resource group.
-// Parameter / Category / Resources are merged down over their block. Each answer cell is coloured by status
-// and lists up to 10 flagged resources. Exports every question (the search and status filter do not apply).
+// Excel: the audit sheet the way the client workbook looks. One column per resource group.
+// Each question gets its answer row, then one row per flagged resource, each a clickable portal link
+// in its resource group's column (an Excel cell can hold only one link).
+// Parameter / Category / Resources are merged down over their block; Parameter reads bottom to top.
+// A thin black line closes each Resources block, a medium one each Category.
+// Exports every question (the search and status filter do not apply).
 const XL_STATUS = { fail:'FAIL', error:'ERROR', review:'REVIEW', pass:'PASS', info:'INFO', na:'N/A', loading:'LOADING' };
 const XL_STYLE = { fail:'fail', error:'error', review:'review', pass:'pass' };
+const XL_MAX_LINKS = 25; // flagged resources listed per cell; the rest are counted
+const plain = s => String(s ?? '').replace(/\s*[—–]\s*/g, ', '); // no em or en dashes in the file
 function exportXlsx() {
   const X = window.Xlsx;
   const sub = $('sub').selectedOptions[0]?.text || '';
-  const width = 5 + data.envs.length;
-  const when = new Date(data.fetchedAt).toLocaleString(undefined, { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
+  const width = 5 + data.envs.length, last = X.col(width - 1);
   const rows = [
-    [{ v:`Azure Security Audit — ${sub}`, s:'title' }],
-    [{ v:`Resource groups: ${data.envs.map(e => e.rg).join(', ')} · Data from ${when} · Read-only scan, generated by Azure Audit`, s:'meta' }],
+    [{ v:plain(`Azure Security Audit: ${sub}`), s:'banner' }, ...Array(width - 1).fill({ v:'', s:'banner' })],
     [],
     // Band over the resource-group columns, so the answer columns read as one group.
     [null, null, null, null, null, ...data.envs.map((_, i) => ({ v:i ? '' : 'Resource groups', s:'band' }))],
     ['Parameter', 'Category', 'Resources', 'Audit Questions', 'Severity', ...data.envs.map(e => e.key === e.rg ? e.rg : `${e.key} (${e.rg})`)].map(v => ({ v, s:'header' })),
   ];
-  const HEAD = rows.length; // data starts on the row after this (1-based)
-  const merges = [`A1:${X.col(width - 1)}1`, `A2:${X.col(width - 1)}2`];
-  if (data.envs.length > 1) merges.push(`F${HEAD - 1}:${X.col(width - 1)}${HEAD - 1}`);
-  // Last row of each category (or parameter) block gets a thick bottom border across the row.
-  const catKey = c => c.parameter + '\u0000' + c.category;
+  const HEAD = rows.length; // header row (1-based); data starts below it
+  const merges = [`A1:${last}1`];
+  if (data.envs.length > 1) merges.push(`F${HEAD - 1}:${last}${HEAD - 1}`);
+
+  const key = (c, upTo) => [c.parameter, c.category, c.resource].slice(0, upTo + 1).join('\u0000');
+  const owner = []; // sheet data row -> check, for merging
   data.checks.forEach((c, n) => {
-    const end = n === data.checks.length - 1 || catKey(data.checks[n + 1]) !== catKey(c);
+    const next = data.checks[n + 1];
+    const edge = !next || key(next, 1) !== key(c, 1) ? 'cat' : key(next, 2) !== key(c, 2) ? 'res' : null;
     const sev = ['High', 'Medium', 'Low'].includes(c.severity) ? c.severity : 'None';
-    const row = [
-      { v:c.parameter, s:'block' }, { v:c.category, s:'block' }, { v:c.resource, s:'block' },
-      { v:c.question, s:'question' },
-      { v:sev === 'None' ? (c.severity === 'Unknown' ? 'Unknown' : '—') : sev, s:sev },
-      ...data.envs.map(e => {
-        const r = c.results[e.key], bad = r.items.filter(i => i.bad);
-        const flagged = bad.length ? `\nFlagged: ${bad.slice(0, 10).map(i => i.name).join(', ')}${bad.length > 10 ? ` (+${bad.length - 10} more)` : ''}` : '';
-        return { v:`${XL_STATUS[r.status] || r.status.toUpperCase()} — ${r.answer}${flagged}`, s:XL_STYLE[r.status] || 'na' };
-      }),
-    ];
-    rows.push(end ? row.map(cell => ({ ...cell, end:true })) : row);
+    const block = [{ v:c.parameter, s:'param' }, { v:c.category, s:'block' }, { v:c.resource, s:'block' }];
+    const bad = data.envs.map(e => c.results[e.key].items.filter(i => i.bad));
+    const extra = Math.max(0, ...bad.map(b => Math.min(b.length, XL_MAX_LINKS) + (b.length > XL_MAX_LINKS ? 1 : 0)));
+    const group = [[...block,
+      { v:plain(c.question), s:'question' },
+      { v:sev === 'None' ? (c.severity === 'Unknown' ? 'Unknown' : '') : sev, s:sev },
+      ...data.envs.map((e, j) => {
+        const r = c.results[e.key], b = bad[j];
+        return { v:plain(`${XL_STATUS[r.status] || r.status.toUpperCase()}: ${r.answer}`) + (b.length ? `\nFlagged (${b.length}):` : ''), s:XL_STYLE[r.status] || 'na' };
+      })]];
+    for (let k = 0; k < extra; k++) group.push([...block, { v:'', s:'question' }, { v:'', s:'None' },
+      ...bad.map(b => k < Math.min(b.length, XL_MAX_LINKS) ? { v:b[k].name, s:'link', link:portal(b[k].id) }
+        : k === XL_MAX_LINKS && b.length > XL_MAX_LINKS ? { v:`+${b.length - XL_MAX_LINKS} more, see the app`, s:'na' } : { v:'', s:'na' })]);
+    if (edge) group[group.length - 1] = group[group.length - 1].map(cell => ({ ...cell, edge }));
+    // Question and severity span the answer row and its resource rows.
+    const top = HEAD + 1 + owner.length;
+    if (group.length > 1) merges.push(`D${top}:D${top + group.length - 1}`, `E${top}:E${top + group.length - 1}`);
+    for (const r of group) { rows.push(r); owner.push(c); }
   });
-  // Merge a column over runs of equal keys (key = this column plus the columns left of it).
-  const keyOf = (c, upTo) => [c.parameter, c.category, c.resource].slice(0, upTo + 1).join('\u0000');
+  // Merge A, B, C over runs of rows whose block is the same (key = this column plus the ones left of it).
   for (let k = 0; k < 3; k++) {
     let start = 0;
-    for (let i = 1; i <= data.checks.length; i++) {
-      if (i < data.checks.length && keyOf(data.checks[i], k) === keyOf(data.checks[start], k)) continue;
+    for (let i = 1; i <= owner.length; i++) {
+      if (i < owner.length && key(owner[i], k) === key(owner[start], k)) continue;
       if (i - start > 1) merges.push(`${X.col(k)}${HEAD + 1 + start}:${X.col(k)}${HEAD + i}`);
       start = i;
     }
   }
   const blob = X.build({
     name: 'Audit',
-    cols: [14.7, 16.7, 19.6, 50.7, 10, ...data.envs.map(() => 46)],
+    cols: [8, 16.7, 19.6, 50.7, 10, ...data.envs.map(() => 46)],
     rows, merges,
+    heights: { 0: 32 },                     // banner row
     freeze: { row: HEAD, col: 4 },          // header row and the question column stay in view
-    filter: `A${HEAD}:${X.col(width - 1)}${HEAD + data.checks.length}`,
+    filter: `A${HEAD}:${last}${HEAD + owner.length}`,
   });
   downloadBlob(blob, fileStem() + '.xlsx');
 }
@@ -801,7 +813,7 @@ function renderSuspects() {
 
   const vis = rows.filter(s => sState.f === 'all' || (sState.f === 'bills' ? s.bills === 'yes' : s.rule === sState.f));
   $('sTitle').textContent = `Suspected resources (${vis.length})` +
-    (cost ? ` — ${money(vis.reduce((a, s) => a + (costOf(s.id) || 0), 0))} in the last ${cost.days} days` : '') +
+    (cost ? `, ${money(vis.reduce((a, s) => a + (costOf(s.id) || 0), 0))} in the last ${cost.days} days` : '') +
     (usage ? '' : usageErr ? ' · usage check failed: ' + usageErr : ' · checking usage of costly resources…');
   $('sRows').innerHTML = !vis.length ? '<p class="muted" style="padding:12px">Nothing suspected.</p>' :
     '<table><tr><th>resource</th><th>resource group</th><th>why suspected</th><th>billing</th><th>cost, 30 days</th></tr>' +

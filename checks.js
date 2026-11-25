@@ -138,7 +138,7 @@ const sizeCheck = (id, question, roles) => ({
       if (scale.minReplicas > 0) alwaysOn++;
       return { name: a.name, id: a.id, bad: false,
         detail: `${cpu} CPU, ${mem} memory, replicas ${scale.minReplicas ?? '0 (default)'} to ${scale.maxReplicas ?? '10 (default)'}` +
-          (appRole(a.name) === 'unclassified' ? ' — unclassified by name' : '') };
+          (appRole(a.name) === 'unclassified' ? ', unclassified by name' : '') };
     });
     return res('review', `${n(items.length, 'app')}, ${alwaysOn} always on (minimum replicas above 0). Judge the sizes.`, items);
   },

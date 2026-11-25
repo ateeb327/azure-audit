@@ -1,7 +1,11 @@
 // Minimal .xlsx writer for the browser. No library: an .xlsx file is a zip of a few XML files.
 //
-//   Xlsx.build({ name, cols:[width], rows:[[cell]], merges:['A1:C1'], freeze:{ row, col }, filter:'A4:H4' }) -> Blob
-//   cell = null | 'text' | number | { v, s, end }  s = a style name from STYLES below; end = thick bottom border
+//   Xlsx.build({ name, cols:[width], rows:[[cell]], merges:['A1:C1'], heights:{ rowIndex: points },
+//                freeze:{ row, col }, filter:'A4:H4' }) -> Blob
+//   cell = null | 'text' | number | { v, s, edge, link }
+//     s    = a style name from STYLES below
+//     edge = 'cat' (medium black bottom line) or 'res' (thin black bottom line), to close a block
+//     link = https URL; the cell becomes a clickable hyperlink
 //
 // Files are stored uncompressed (zip method 0): simpler and always valid, and an audit sheet is small.
 // Strings are written inline (t="inlineStr"), so no shared-strings table is needed.
@@ -19,6 +23,9 @@
     amber: '<font><sz val="10"/><color rgb="FF7F5F00"/><name val="Calibri"/></font>',
     green: '<font><sz val="10"/><color rgb="FF006100"/><name val="Calibri"/></font>',
     band: '<font><b/><sz val="11"/><name val="Calibri"/></font>',
+    banner: '<font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>',
+    param: '<font><b/><sz val="14"/><name val="Calibri"/></font>',
+    link: '<font><u/><sz val="10"/><color rgb="FF0563C1"/><name val="Calibri"/></font>',
   };
   const FILLS = { none: null, header: 'FF242424', block: 'FFD9D9D9', fail: 'FFFDE2E2', review: 'FFFFF2CC', pass: 'FFE2EFDA',
     high: 'FF9C2A2A', medium: 'FFFFC000', low: 'FF4D93D9', band: 'FFFFFF00' };
@@ -39,13 +46,18 @@
     Low: ['white', 'low', 'middle'],
     None: ['muted', 'none', 'middle'],
     band: ['band', 'band', 'middle'],
+    banner: ['banner', 'header', 'middle'],
+    param: ['param', 'block', 'rotate'],
+    link: ['link', 'none', 'top'],
   };
   const fontKeys = Object.keys(FONTS), fillKeys = Object.keys(FILLS), styleKeys = Object.keys(STYLES);
+  const EDGES = ['cat', 'res']; // bottom lines: medium black, thin black
   const ALIGN = {
     '': '',
     center: '<alignment vertical="center" wrapText="1"/>',
     top: '<alignment vertical="top" wrapText="1"/>',
     middle: '<alignment horizontal="center" vertical="center"/>',
+    rotate: '<alignment horizontal="center" vertical="center" textRotation="90" wrapText="1"/>', // text reads bottom to top
   };
 
   function stylesXml() {
@@ -53,23 +65,26 @@
     const fills = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>',
       ...fillKeys.slice(1).map((k) => `<fill><patternFill patternType="solid"><fgColor rgb="${FILLS[k]}"/><bgColor indexed="64"/></patternFill></fill>`)];
     const fillId = (k) => (k === 'none' ? 0 : fillKeys.indexOf(k) + 1);
-    // Every style twice: first with its normal border, then (index + styleKeys.length) with a thick bottom
-    // border, for the last row of a block ({ v, s, end:true }).
-    const xf = (k, end) => {
+    // Every style once per EDGES entry: normal border, then a bottom line closing a block.
+    // Index of a cell's style = style position + edge position * styleKeys.length.
+    const xf = (k, edge) => {
       const [font, fill, align] = STYLES[k];
-      const border = end ? 2 : k === 'title' || k === 'meta' || k === 'default' ? 0 : 1;
+      // borders: 0 none, 1 thin grey, then one per EDGES entry
+      const border = edge ? EDGES.indexOf(edge) + 2 : k === 'title' || k === 'meta' || k === 'default' ? 0 : 1;
       return `<xf numFmtId="0" fontId="${fontKeys.indexOf(font)}" fillId="${fillId(fill)}" borderId="${border}" xfId="0"` +
         ` applyFont="1" applyFill="1" applyBorder="1"${align ? ' applyAlignment="1">' + ALIGN[align] + '</xf>' : '/>'}`;
     };
-    const xfs = [...styleKeys.map((k) => xf(k, false)), ...styleKeys.map((k) => xf(k, true))];
+    const xfs = [null, ...EDGES].flatMap((edge) => styleKeys.map((k) => xf(k, edge)));
     const side = (s, w = 'thin', c = 'FFBFBFBF') => `<${s} style="${w}"><color rgb="${c}"/></${s}>`;
-    const thin = side('left') + side('right') + side('top') + side('bottom') + '<diagonal/>';
-    const thick = side('left') + side('right') + side('top') + side('bottom', 'medium', 'FF000000') + '<diagonal/>';
+    const box = (bottom) => side('left') + side('right') + side('top') + bottom + '<diagonal/>';
+    const borders = ['<left/><right/><top/><bottom/><diagonal/>', box(side('bottom')),
+      box(side('bottom', 'medium', 'FF000000')), // edge "cat": end of a category
+      box(side('bottom', 'thin', 'FF000000'))];   // edge "res": end of a resource block
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
       `<fonts count="${fontKeys.length}">${fontKeys.map((k) => FONTS[k]).join('')}</fonts>` +
       `<fills count="${fills.length}">${fills.join('')}</fills>` +
-      `<borders count="3"><border><left/><right/><top/><bottom/><diagonal/></border><border>${thin}</border><border>${thick}</border></borders>` +
+      `<borders count="${borders.length}">${borders.map((b) => `<border>${b}</border>`).join('')}</borders>` +
       '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
       `<cellXfs count="${xfs.length}">${xfs.join('')}</cellXfs>` +
       '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
@@ -81,11 +96,13 @@
   const xml = (s) => String(s).slice(0, 32000).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
     .replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-  function cellXml(c, ref) {
+  function cellXml(c, ref, links) {
     if (c == null) return '';
     const v = typeof c === 'object' ? c.v : c;
     const o = typeof c === 'object' ? c : {};
-    const s = o.s || o.end ? ` s="${Math.max(0, styleKeys.indexOf(o.s || 'default')) + (o.end ? styleKeys.length : 0)}"` : '';
+    const edge = EDGES.indexOf(o.edge) + 1; // 0 = no closing line
+    const s = o.s || edge ? ` s="${Math.max(0, styleKeys.indexOf(o.s || 'default')) + edge * styleKeys.length}"` : '';
+    if (o.link && /^https:\/\//.test(o.link)) links.push({ ref, url: o.link });
     if (v == null || v === '') return s ? `<c r="${ref}"${s}/>` : '';
     if (typeof v === 'number') return `<c r="${ref}"${s}><v>${v}</v></c>`;
     return `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${xml(v)}</t></is></c>`;
@@ -96,20 +113,24 @@
       `topLeftCell="${col(sh.freeze.col)}${sh.freeze.row + 1}" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>`
       : '<sheetViews><sheetView workbookViewId="0"/></sheetViews>';
     const cols = sh.cols.length ? `<cols>${sh.cols.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>` : '';
-    const rows = sh.rows.map((r, i) => `<row r="${i + 1}">${r.map((c, j) => cellXml(c, col(j) + (i + 1))).join('')}</row>`).join('');
+    const links = sh.links; // filled while writing cells
+    const ht = (i) => (sh.heights[i] ? ` ht="${sh.heights[i]}" customHeight="1"` : '');
+    const rows = sh.rows.map((r, i) => `<row r="${i + 1}"${ht(i)}>${r.map((c, j) => cellXml(c, col(j) + (i + 1), links)).join('')}</row>`).join('');
     const merges = sh.merges.length ? `<mergeCells count="${sh.merges.length}">${sh.merges.map((m) => `<mergeCell ref="${m}"/>`).join('')}</mergeCells>` : '';
+    const hyper = links.length ? `<hyperlinks>${links.map((l, i) => `<hyperlink ref="${l.ref}" r:id="rId${i + 1}"/>`).join('')}</hyperlinks>` : '';
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
       '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>' + // print: fit all columns on the page width
       pane + '<sheetFormatPr defaultRowHeight="15"/>' + cols + `<sheetData>${rows}</sheetData>` +
-      (sh.filter ? `<autoFilter ref="${sh.filter}"/>` : '') + merges +
+      (sh.filter ? `<autoFilter ref="${sh.filter}"/>` : '') + merges + hyper +
       '<pageMargins left="0.5" right="0.5" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>' +
       '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>';
   }
 
   function workbookFiles(sh) {
     const name = xml(String(sh.name || 'Audit').replace(/[\\/?*[\]:]/g, ' ').slice(0, 31));
-    return {
+    const sheet = sheetXml(sh); // first, so sh.links is filled
+    const files = {
       '[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
@@ -131,8 +152,14 @@
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
       'xl/styles.xml': stylesXml(),
-      'xl/worksheets/sheet1.xml': sheetXml(sh),
+      'xl/worksheets/sheet1.xml': sheet,
     };
+    // Links point outside the file, so each one is a relationship of the sheet.
+    if (sh.links.length) files['xl/worksheets/_rels/sheet1.xml.rels'] = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      sh.links.map((l, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${xml(l.url)}" TargetMode="External"/>`).join('') +
+      '</Relationships>';
+    return files;
   }
 
   // ---- zip (stored, no compression) ----
@@ -172,7 +199,7 @@
   }
 
   const MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  const bytes = (sheet) => zip(workbookFiles({ cols: [], rows: [], merges: [], ...sheet }));
+  const bytes = (sheet) => zip(workbookFiles({ cols: [], rows: [], merges: [], heights: {}, ...sheet, links: [] }));
   const build = (sheet) => new Blob([bytes(sheet)], { type: MIME });
   const api = { build, bytes, col };
   if (typeof module !== 'undefined') module.exports = api; else window.Xlsx = api;
