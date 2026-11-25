@@ -196,8 +196,8 @@
   .nm-info { padding:0 12px 12px; } .nm-info:empty { display:none; }
   .nm-info h4 { margin:8px 0 4px; } .nm-info ul { margin:4px 0; padding-left:18px; }
   /* Under a flagged resource in an open cell: its risk acceptance, or the link to accept it. */
-  .risk { font-size:13px; color:var(--muted); margin:2px 0 4px; }
-  .risk.ok { color:var(--text); }
+  .risk-line { font-size:13px; color:var(--muted); margin:2px 0 4px; }
+  .risk-line.ok { color:var(--text); }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -709,10 +709,10 @@ function riskLine(c, env, i) {
   if (!i.bad || c.raw?.[env]?.status !== 'fail') return '';
   const k = Risk.key(c.id, i), btn = label => `<button class="link risk-act" data-r="${esc(k)}" data-c="${esc(c.id)}" data-n="${esc(i.name)}">${label}</button>`;
   const r = i.risk;
-  if (!r) return `<div class="risk">${btn('Accept risk')}</div>`;
-  if (r.state === 'accepted') return `<div class="risk ok"><span class="badge accepted">risk accepted</span>${esc(day(r.at))}: ${esc(r.reason)}${r.unknown ? ' <span class="muted">(creation time unknown)</span>' : ''} ${btn('Edit')}</div>`;
-  if (r.state === 'recreated') return `<div class="risk">Acceptance dropped: this resource was created again on ${esc(day(r.createdAt))}, after it was accepted on ${esc(day(r.at))}. ${btn('Accept again')}</div>`;
-  return `<div class="risk">Acceptance paused: creation times could not be read, so it is not counted.</div>`;
+  if (!r) return `<div class="risk-line">${btn('Accept risk')}</div>`;
+  if (r.state === 'accepted') return `<div class="risk-line ok"><span class="badge accepted">risk accepted</span>${esc(day(r.at))}: ${esc(r.reason)}${r.unknown ? ' <span class="muted">(creation time unknown)</span>' : ''} ${btn('Edit')}</div>`;
+  if (r.state === 'recreated') return `<div class="risk-line">Acceptance dropped: this resource was created again on ${esc(day(r.createdAt))}, after it was accepted on ${esc(day(r.at))}. ${btn('Accept again')}</div>`;
+  return `<div class="risk-line">Acceptance paused: creation times could not be read, so it is not counted.</div>`;
 }
 
 // ---------- since last audit ----------
