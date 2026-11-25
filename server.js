@@ -6,6 +6,7 @@
 //       Cost Management  - what it cost in the last 30 days
 //     plus GETs: Azure Monitor metrics - whether resources were used at all
 //                database settings  - auditing, encryption, diagnostic settings, Postgres parameters
+//                resource lists     - when each resource in the selected groups was created (risk acceptances)
 //     Every GET path is built from a resource id that came from Resource Graph, never from the browser.
 //   - Every KQL string is a constant in Q below. Browser input never enters KQL.
 //     The subscription id goes into the request's `subscriptions` scope field,
@@ -334,6 +335,39 @@ const fetchDbSettings = (sub, rgs, refresh) =>
     return { sqlDbs: sqlFacts, pgs: pgFacts, storages: stFacts, fetchedAt: new Date().toISOString() };
   }, refresh, COST_TTL);
 
+// ---- Creation time of every resource in the selected groups ----
+// One paged GET per resource group. The page uses it for risk acceptances (rules in risk.js):
+// an acceptance made before a resource was deleted and created again no longer holds.
+const RES_API = 'api-version=2021-04-01';
+
+async function armList(path) {
+  const bearer = await getToken();
+  const out = [];
+  let url = COST_HOST + path.slice(1), retries = 0;
+  while (url) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + bearer } });
+    const text = await res.text();
+    if (res.status === 429 && retries++ < 2) {
+      await new Promise((r) => setTimeout(r, Math.min(Number(res.headers.get('retry-after')) || 5, 20) * 1000));
+      continue;
+    }
+    if (!res.ok) throw new Error(`Resource list ${res.status}: ${text.slice(0, 200)}`);
+    const j = JSON.parse(text);
+    out.push(...(j.value || []));
+    // Next page: only ever follow a link back to Azure itself, the token goes with it.
+    url = j.nextLink && j.nextLink.startsWith(COST_HOST) ? j.nextLink : null;
+  }
+  return out;
+}
+
+// { lowercased resource id: ISO creation time }. Resource group names were checked against Azure's list (pickRgs).
+const fetchCreated = (sub, rgs, refresh) =>
+  cached('created:' + sub + ':' + rgs.map(lower).sort().join(','), async () => {
+    const lists = await pool(rgs, DB_PARALLEL, (rg) =>
+      armList(`/subscriptions/${sub}/resourceGroups/${encodeURIComponent(rg)}/resources?$expand=createdTime&${RES_API}`));
+    return Object.fromEntries(lists.flat().filter((r) => r.createdTime).map((r) => [lower(r.id), r.createdTime]));
+  }, refresh);
+
 // Short column label per resource group: dev / stg / prod when the name says so, else the name.
 function makeEnvs(rgs) {
   const guess = (rg) => {
@@ -372,7 +406,11 @@ async function audit(params) {
   const sub = await validSub(params.get('sub'));
   const rgs = await pickRgs(sub, params);
 
-  const data = await fetchSub(sub, params.has('refresh'));
+  // Creation times may fail on their own (permissions): the audit still runs, the page then pauses risk acceptances.
+  const [data, created] = await Promise.all([
+    fetchSub(sub, params.has('refresh')),
+    fetchCreated(sub, rgs, params.has('refresh')).then((times) => ({ times }), (e) => ({ error: e.message })),
+  ]);
   const envs = makeEnvs(rgs);
   const wanted = new Set(rgs.map(lower));
   return {
@@ -384,6 +422,7 @@ async function audit(params) {
     ],
     suspects: findSuspects([...data.net, ...data.extra]), // whole subscription
     rows: data.all.filter((r) => wanted.has(lower(r.resourceGroup))),
+    created,
     fetchedAt: data.fetchedAt,
     ms: Date.now() - t0,
   };
@@ -414,10 +453,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     return fs.createReadStream(path.join(__dirname, 'index.html')).pipe(res);
   }
-  // The page's Excel writer. One fixed file name: no path from the URL ever reaches the disk.
-  if (url.pathname === '/xlsx.js') {
+  // The page's Excel writer and risk rules. Fixed file names: no path from the URL ever reaches the disk.
+  const script = { '/xlsx.js': 'xlsx.js', '/risk.js': 'risk.js' }[url.pathname];
+  if (script) {
     res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
-    return fs.createReadStream(path.join(__dirname, 'xlsx.js')).pipe(res);
+    return fs.createReadStream(path.join(__dirname, script)).pipe(res);
   }
   const route = routes[url.pathname];
   if (!route) return res.writeHead(404).end('not found');

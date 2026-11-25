@@ -92,7 +92,7 @@
   .uneven td.n { color:var(--warn); font-weight:600; }
   .badge { display:inline-block; padding:1px 6px; border-radius:10px; font-size:12px; margin-right:4px; font-weight:600; text-transform:uppercase; }
   .badge.fail, .badge.error, .badge.bad { color:var(--bad); background:var(--bad-bg); }
-  .badge.review, .badge.warn { color:var(--warn); background:var(--warn-bg); }
+  .badge.review, .badge.warn, .badge.accepted { color:var(--warn); background:var(--warn-bg); }
   .badge.pass, .badge.ok { color:var(--ok); background:var(--ok-bg); }
   .badge.info, .badge.na, .badge.loading { color:var(--muted); background:var(--bg); }
   .badge.High { color:#fff; background:var(--sev-high); }
@@ -153,6 +153,20 @@
   .ev { margin:0; padding:0; list-style:none; } .ev li { padding:3px 0; } .ev li.bad a { color:var(--bad); font-weight:600; }
   a { color:var(--accent); }
   .err { margin:16px; padding:12px; border-radius:8px; color:var(--bad); background:var(--bad-bg); white-space:pre-wrap; }
+  /* Comment marker next to a question: faint until the row is hovered, solid when a comment exists. */
+  .cmt { border:none; background:none; padding:2px; margin-left:4px; color:var(--muted); line-height:0; vertical-align:-3px; opacity:0; cursor:pointer; }
+  tr:hover .cmt, .cmt:focus-visible, .cmt.has { opacity:1; }
+  .cmt.has { color:var(--accent); }
+  #cmtPop { position:absolute; z-index:30; width:340px; max-width:calc(100vw - 16px); display:grid; gap:8px; padding:12px; background:var(--panel);
+    border:1px solid var(--line); border-radius:10px; box-shadow:0 12px 32px rgba(15,18,22,.16), 0 2px 6px rgba(15,18,22,.08); }
+  #cmtPop label { font-weight:600; }
+  #cmtPop textarea { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:6px 8px; min-height:96px; resize:vertical; }
+  #cmtPop .acts { display:flex; gap:8px; align-items:center; }
+  #cmtPop .acts small { color:var(--muted); margin-right:auto; font-size:12px; }
+  #cmtPop button:disabled { opacity:.45; cursor:not-allowed; }
+  /* Under a flagged resource in an open cell: its risk acceptance, or the link to accept it. */
+  .risk { font-size:13px; color:var(--muted); margin:2px 0 4px; }
+  .risk.ok { color:var(--text); }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -202,6 +216,11 @@
       </span></span></span></h2>
     <div id="aRows"><p class="muted" style="padding:12px">No audit run yet.</p></div>
   </div>
+  <div id="cmtPop" role="dialog" aria-labelledby="cmtQ" hidden>
+    <label id="cmtQ" for="cmtText"></label>
+    <textarea id="cmtText" maxlength="2000" placeholder="A note to remember. Goes into the Excel and CSV download."></textarea>
+    <div class="acts"><small id="cmtWhen"></small><button class="link" data-act="del">Delete</button><button data-act="cancel">Cancel</button><button class="primary" data-act="save">Save</button></div>
+  </div>
 </main>
 
 <main id="suspect" hidden>
@@ -221,6 +240,7 @@
 </main>
 
 <script src="/xlsx.js"></script>
+<script src="/risk.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -337,6 +357,7 @@ async function run(refresh) {
     // Every group ticked: ask for "all" instead of sending a very long list of names.
     const which = rgs.length === rgList.length ? 'all=1' : 'rgs=' + rgs.map(encodeURIComponent).join(',');
     data = await api(`/api/audit?sub=${encodeURIComponent(sub)}&${which}${refresh ? '&refresh=1' : ''}`);
+    data.sub = sub; loadNotes(); applyRisks();
     $('meta').textContent = 'Data from ' + new Date(data.fetchedAt).toLocaleString(undefined, { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     $('meta').title = `Loaded in ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
@@ -362,6 +383,7 @@ async function loadDb(sub, which, refresh) {
   if (data !== at) return; // a newer audit (or another subscription) replaced this one
   const byId = new Map(rows.map(c => [c.id, c]));
   data.checks = data.checks.map(c => byId.get(c.id) || c);
+  applyRisks();
   renderOverview(); renderAudit();
 }
 
@@ -415,7 +437,7 @@ function renderOverview() {
   // If the sheet check does not fail there, the Defender fail still counts: nothing is hidden.
   const byId = new Map(data.checks.map(c => [c.id, c]));
   const repeat = (c, key) => c.sameAs && byId.get(c.sameAs)?.results[key].status === 'fail';
-  let repeats = 0;
+  let repeats = 0, accepted = 0;
   // One row per selected resource group (full name), even when it has no fails.
   const byEnv = new Map(data.envs.map(e => [e.rg, blank()])), byCat = new Map();
   for (const c of data.checks) {
@@ -424,6 +446,7 @@ function renderOverview() {
     for (const e of data.envs) {
       const s = c.results[e.key].status;
       if (s === 'fail' && repeat(c, e.key)) { repeats++; continue; }
+      if (s === 'accepted') accepted++;
       const k = s === 'fail' ? sev : s === 'review' ? 'review' : null;
       if (k) { byEnv.get(e.rg)[k]++; byCat.get(c.category)[k]++; }
     }
@@ -452,7 +475,7 @@ function renderOverview() {
       </div>
       <div class="meter" role="img" aria-label="${failTotal} fails: ${tot.High} high, ${tot.Medium} medium, ${tot.Low} low; ${tot.review} need review">
         ${[...SEVS, 'review'].map(k => tot[k] ? `<i class="sev-${k}" style="width:${tot[k] / meterMax * 100}%"></i>` : '').join('')}</div>
-      <p class="note">${failTotal} fails across ${groups(data.envs.length)}; a check failing in two groups counts twice.${repeats ? ` ${repeats} Defender finding${repeats === 1 ? '' : 's'} repeat a sheet check and ${repeats === 1 ? 'is' : 'are'} counted once.` : ''}</p>
+      <p class="note">${failTotal} fails across ${groups(data.envs.length)}; a check failing in two groups counts twice.${repeats ? ` ${repeats} Defender finding${repeats === 1 ? '' : 's'} repeat a sheet check and ${repeats === 1 ? 'is' : 'are'} counted once.` : ''}${accepted ? ` <button class="link" data-go="audit:accepted">${accepted} risk-accepted fail${accepted === 1 ? '' : 's'}</button> not counted.` : ''}${data.created?.error ? ' Risk acceptances paused: could not read creation times.' : ''}</p>
     </section>
     <section class="band" aria-label="Cost">
       <div class="band-head"><h2>Cost</h2><button class="link" data-go="suspect">Open suspected resources</button></div>
@@ -593,9 +616,114 @@ $('oTop').onclick = e => {
 // Click a cell to see the resources behind the answer.
 const aState = { status:'all', open:new Set(), q:'' };
 const STATUS = [
-  { id:'fail', label:'Fail', cls:'bad' }, { id:'review', label:'Needs review', cls:'warn' },
+  { id:'fail', label:'Fail', cls:'bad' }, { id:'review', label:'Needs review', cls:'warn' }, { id:'accepted', label:'Risk accepted', cls:'warn' },
   { id:'pass', label:'Pass', cls:'ok' }, { id:'info', label:'Info', cls:'' }, { id:'na', label:'Not applicable', cls:'' },
 ];
+
+// ---------- comments ----------
+// One note per audit question, per subscription, kept in this browser only (localStorage).
+// Filed under the check id: unique (test/checks.test.js guards it) and unchanged when a question's wording is edited.
+// Shown as an icon next to the question (hover shows the text, click edits it); exported as the Comments column.
+//   localStorage 'audit.comments.<subscription id>' = { [check id]: { text, at: ISO date } }
+let comments = {};
+const notesKey = kind => `audit.${kind}.` + (data?.sub || '');
+const cmtOf = id => comments[id]?.text || '';
+function setComment(id, text) {
+  if (text) comments[id] = { text, at: new Date().toISOString() }; else delete comments[id];
+  save(notesKey('comments'), comments);
+}
+const CMT_ICON = fill => `<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5h10a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H7.5L4.5 14v-2.5H3A1.5 1.5 0 0 1 1.5 10V4A1.5 1.5 0 0 1 3 2.5z" fill="${fill ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`;
+const cmtBtn = t => `<button class="cmt ${t ? 'has' : ''}" title="${esc(t || 'Add a comment')}" aria-label="${t ? 'Edit comment: ' + esc(t) : 'Add a comment'}">${CMT_ICON(!!t)}</button>`;
+const day = iso => new Date(iso).toLocaleDateString(undefined, { day:'numeric', month:'short', year:'numeric' });
+
+// ---------- risk acceptances ----------
+// Per flagged resource of a failing check, with a required reason. Kept in this browser only:
+//   localStorage 'audit.risks.<subscription id>' = { [Risk.key(check id, item)]: { reason, at: ISO date } }
+// Rules (when an acceptance holds, what the cell shows) live in risk.js and are tested in test/risk.test.js.
+// Each check keeps Azure's answer in c.raw; c.results is that answer with acceptances applied,
+// so Overview, Audit and the downloads all read the same thing.
+let risks = {};
+const loadNotes = () => { comments = read(notesKey('comments')) || {}; risks = read(notesKey('risks')) || {}; };
+function applyRisks() {
+  if (!data) return;
+  for (const c of data.checks) {
+    c.raw ||= c.results;
+    c.results = Object.fromEntries(Object.entries(c.raw).map(([k, r]) => [k, Risk.apply(c.id, r, risks, data.created)]));
+  }
+}
+function setRisk(key, reason, keepAt) {
+  if (reason) risks[key] = { reason, at: keepAt || new Date().toISOString() }; else delete risks[key];
+  save(notesKey('risks'), risks);
+  applyRisks(); renderOverview();
+}
+// The line under a flagged resource in an open cell: its acceptance, or the link to accept it.
+function riskLine(c, env, i) {
+  if (!i.bad || c.raw?.[env]?.status !== 'fail') return '';
+  const k = Risk.key(c.id, i), btn = label => `<button class="link risk-act" data-r="${esc(k)}" data-c="${esc(c.id)}" data-n="${esc(i.name)}">${label}</button>`;
+  const r = i.risk;
+  if (!r) return `<div class="risk">${btn('Accept risk')}</div>`;
+  if (r.state === 'accepted') return `<div class="risk ok"><span class="badge accepted">risk accepted</span>${esc(day(r.at))}: ${esc(r.reason)}${r.unknown ? ' <span class="muted">(creation time unknown)</span>' : ''} ${btn('Edit')}</div>`;
+  if (r.state === 'recreated') return `<div class="risk">Acceptance dropped: this resource was created again on ${esc(day(r.createdAt))}, after it was accepted on ${esc(day(r.at))}. ${btn('Accept again')}</div>`;
+  return `<div class="risk">Acceptance paused: creation times could not be read, so it is not counted.</div>`;
+}
+
+// ---------- note box: one popover for comments and risk acceptances ----------
+// o: { title, text, placeholder, when, required, saveLabel, delLabel, save(text), del(), done() }
+let pop = null;
+function openPop(anchor, o) {
+  pop = o;
+  const box = $('cmtPop'), del = box.querySelector('[data-act=del]'), ok = box.querySelector('[data-act=save]');
+  $('cmtQ').textContent = o.title;
+  $('cmtText').value = o.text || ''; $('cmtText').placeholder = o.placeholder;
+  $('cmtWhen').textContent = o.when;
+  del.hidden = !o.del; del.textContent = o.delLabel || 'Delete';
+  ok.textContent = o.saveLabel || 'Save';
+  syncPop();
+  const r = anchor.getBoundingClientRect();
+  box.hidden = false;
+  box.style.top = (r.bottom + window.scrollY + 6) + 'px';
+  box.style.left = Math.max(8, Math.min(r.left + window.scrollX, window.scrollX + document.documentElement.clientWidth - box.offsetWidth - 8)) + 'px';
+  $('cmtText').focus();
+}
+// A required reason: Save stays off until something is typed.
+const syncPop = () => { $('cmtPop').querySelector('[data-act=save]').disabled = !!pop?.required && !$('cmtText').value.trim(); };
+function closePop(act) {
+  if (!pop) return;
+  const p = pop, text = $('cmtText').value.trim();
+  if (act === 'save' && p.required && !text) return;
+  pop = null; $('cmtPop').hidden = true;
+  if (act === 'save') p.save(text);
+  if (act === 'del') p.del();
+  p.done();
+}
+$('cmtPop').onclick = e => { const b = e.target.closest('[data-act]'); if (b && !b.disabled) closePop(b.dataset.act); };
+$('cmtText').oninput = syncPop;
+$('cmtText').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) closePop('save'); };
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && pop) closePop('cancel'); });
+// A click outside closes the box only when nothing was typed, so a half-written note is not lost.
+document.addEventListener('mousedown', e => {
+  if (pop && !e.target.closest('#cmtPop, .cmt, .risk-act') && $('cmtText').value.trim() === (pop.text || '')) closePop('cancel');
+});
+
+function openCmt(btn) {
+  const id = btn.closest('[data-c]').dataset.c, c = data.checks.find(x => x.id === id), at = comments[id]?.at;
+  openPop(btn, { title: c.question, text: cmtOf(id), placeholder: 'A note to remember. Goes into the Excel and CSV download.',
+    when: at ? 'Saved ' + day(at) : 'Kept in this browser only',
+    save: t => setComment(id, t), del: at ? () => setComment(id, '') : null,
+    done: () => { renderAudit(); document.querySelector(`#aRows tr[data-c="${CSS.escape(id)}"] .cmt`)?.focus(); } });
+}
+function openRisk(btn) {
+  const { r: k, c: id, n: name } = btn.dataset, acc = risks[k];
+  // Editing the reason of a valid acceptance keeps its date; accepting again after a re-creation starts a new one.
+  const item = Object.values(data.checks.find(x => x.id === id).results).flatMap(r => r.items).find(i => Risk.key(id, i) === k);
+  const keepAt = item?.risk?.state === 'accepted' ? acc.at : null;
+  openPop(btn, { title: 'Accept risk: ' + name, text: acc?.reason || '', required: true,
+    placeholder: 'Why is this risk accepted? Required.',
+    when: keepAt ? 'Accepted ' + day(acc.at) : 'Shown yellow, never as a pass',
+    saveLabel: keepAt ? 'Save' : 'Accept risk', delLabel: 'Withdraw',
+    save: t => setRisk(k, t, keepAt), del: acc ? () => setRisk(k, null) : null,
+    done: () => { renderAudit(); document.querySelector(`#aRows .risk-act[data-r="${CSS.escape(k)}"]`)?.focus(); } });
+}
 
 // ---------- audit search ----------
 // Every typed word must match somewhere in the row: question, block (parameter, category, resource),
@@ -622,7 +750,7 @@ function searchTerms(q) {
   });
 }
 function rowText(c) {
-  return [c.parameter, c.category, c.resource, c.question,
+  return [c.parameter, c.category, c.resource, c.question, cmtOf(c.id),
     ...Object.values(c.results).flatMap(r => [r.answer, ...r.items.flatMap(i => [i.name, i.detail])])].join('\n');
 }
 const termRe = g => new RegExp(g.join('|'), 'i');
@@ -657,16 +785,18 @@ function renderAudit() {
     const sev = c.severity && c.severity !== 'None' ? `<span class="badge ${esc(c.severity)}">${esc(c.severity)}</span>` : '';
     const twin = c.sameAs && data.checks.find(x => x.id === c.sameAs); // sheet check reporting the same problem
     const note = twin ? `<div class="muted">Same problem as: ${esc(twin.question)}. Counted once in Overview.</div>` : '';
-    html += `<tr data-c="${esc(c.id)}"><td>${sev}${h(c.question)}${note}</td>${envs.map(e => {
+    const cmt = cmtOf(c.id);
+    const cmtHit = terms.length && cmt && terms.some(g => termRe(g).test(cmt)) ? '<div class="muted">match in the comment</div>' : '';
+    html += `<tr data-c="${esc(c.id)}"><td>${sev}${h(c.question)}${cmtBtn(cmt)}${note}${cmtHit}</td>${envs.map(e => {
       const r = c.results[e], key = c.id + '|' + e;
-      return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status}</span>${h(r.answer)}` +
+      return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status === 'accepted' ? 'risk accepted' : r.status}</span>${h(r.answer)}` +
         (inItems(r) && !terms.every(g => termRe(g).test([g0, c.question, r.answer].join(' '))) ? '<div class="muted">match in the resource list</div>' : '') + '</td>';
     }).join('')}</tr>`;
     for (const e of envs) {
       if (!aState.open.has(c.id + '|' + e)) continue;
       const r = c.results[e];
       html += `<tr class="detail"><td colspan="${envs.length + 1}"><h4>${esc(e)}: ${esc(r.answer)}</h4>${r.items.length
-        ? `<ul class="ev">${r.items.map(i => `<li class="${i.bad ? 'bad' : ''}"><a href="${esc(portal(i.id))}" target="_blank" rel="noopener">${h(i.name)}</a><span class="muted">: ${h(i.detail)}</span></li>`).join('')}</ul>`
+        ? `<ul class="ev">${r.items.map(i => `<li class="${i.bad ? 'bad' : ''}"><a href="${esc(portal(i.id))}" target="_blank" rel="noopener">${h(i.name)}</a><span class="muted">: ${h(i.detail)}</span>${riskLine(c, e, i)}</li>`).join('')}</ul>`
         : '<span class="muted">No resources to list.</span>'}</td></tr>`;
     }
   }
@@ -680,6 +810,8 @@ $('aQ').oninput = e => { aState.q = e.target.value; renderAudit(); };
 $('aQ').onkeydown = e => { if (e.key === 'Escape') { e.target.value = aState.q = ''; renderAudit(); } };
 $('aRows').onclick = e => {
   if (e.target.closest('a')) return;
+  const cb = e.target.closest('.cmt'); if (cb) { openCmt(cb); return; }
+  const rb = e.target.closest('.risk-act'); if (rb) { openRisk(rb); return; }
   const c = e.target.closest('[data-k]'); if (!c) return;
   aState.open.has(c.dataset.k) ? aState.open.delete(c.dataset.k) : aState.open.add(c.dataset.k); renderAudit();
 };
@@ -702,24 +834,27 @@ const fileStem = () => 'azure-audit-' + ($('sub').selectedOptions[0]?.text || 's
 // Parameter / Category / Resources are merged down over their block; Parameter reads bottom to top.
 // A thin black line closes each Resources block, a medium one each Category.
 // Exports every question (the search and status filter do not apply).
-const XL_STATUS = { fail:'FAIL', error:'ERROR', review:'REVIEW', pass:'PASS', info:'INFO', na:'N/A', loading:'LOADING' };
-const XL_STYLE = { fail:'fail', error:'error', review:'review', pass:'pass' };
+const XL_STATUS = { fail:'FAIL', error:'ERROR', review:'REVIEW', pass:'PASS', info:'INFO', na:'N/A', loading:'LOADING', accepted:'RISK ACCEPTED' };
+const XL_STYLE = { fail:'fail', error:'error', review:'review', pass:'pass', accepted:'review' }; // accepted: yellow, never green
+// A flagged resource's link text, with its acceptance when one holds.
+const xlFlagged = i => i.name + (i.risk?.state === 'accepted' ? ` (risk accepted: ${i.risk.reason})` : '');
 const XL_MAX_LINKS = 25; // flagged resources listed per cell; the rest are counted
 const plain = s => String(s ?? '').replace(/\s*[—–]\s*/g, ', '); // no em or en dashes in the file
 function exportXlsx() {
   const X = window.Xlsx;
   const sub = $('sub').selectedOptions[0]?.text || '';
-  const width = 5 + data.envs.length, last = X.col(width - 1);
+  // Columns: A-E sheet columns, one per resource group, then Comments (last).
+  const width = 6 + data.envs.length, last = X.col(width - 1), lastEnv = X.col(width - 2);
   const rows = [
     [{ v:plain(`Azure Security Audit: ${sub}`), s:'banner' }, ...Array(width - 1).fill({ v:'', s:'banner' })],
     [],
     // Band over the resource-group columns, so the answer columns read as one group.
     [null, null, null, null, null, ...data.envs.map((_, i) => ({ v:i ? '' : 'Resource groups', s:'band' }))],
-    ['Parameter', 'Category', 'Resources', 'Audit Questions', 'Severity', ...data.envs.map(e => e.key === e.rg ? e.rg : `${e.key} (${e.rg})`)].map(v => ({ v, s:'header' })),
+    ['Parameter', 'Category', 'Resources', 'Audit Questions', 'Severity', ...data.envs.map(e => e.key === e.rg ? e.rg : `${e.key} (${e.rg})`), 'Comments'].map(v => ({ v, s:'header' })),
   ];
   const HEAD = rows.length; // header row (1-based); data starts below it
   const merges = [`A1:${last}1`];
-  if (data.envs.length > 1) merges.push(`F${HEAD - 1}:${last}${HEAD - 1}`);
+  if (data.envs.length > 1) merges.push(`F${HEAD - 1}:${lastEnv}${HEAD - 1}`);
 
   const key = (c, upTo) => [c.parameter, c.category, c.resource].slice(0, upTo + 1).join('\u0000');
   const owner = []; // sheet data row -> check, for merging
@@ -736,14 +871,16 @@ function exportXlsx() {
       ...data.envs.map((e, j) => {
         const r = c.results[e.key], b = bad[j];
         return { v:plain(`${XL_STATUS[r.status] || r.status.toUpperCase()}: ${r.answer}`) + (b.length ? `\nFlagged (${b.length}):` : ''), s:XL_STYLE[r.status] || 'na' };
-      })]];
+      }),
+      { v:plain(cmtOf(c.id)), s:'question' }]];
     for (let k = 0; k < extra; k++) group.push([...block, { v:'', s:'question' }, { v:'', s:'None' },
-      ...bad.map(b => k < Math.min(b.length, XL_MAX_LINKS) ? { v:b[k].name, s:'link', link:portal(b[k].id) }
-        : k === XL_MAX_LINKS && b.length > XL_MAX_LINKS ? { v:`+${b.length - XL_MAX_LINKS} more, see the app`, s:'na' } : { v:'', s:'na' })]);
+      ...bad.map(b => k < Math.min(b.length, XL_MAX_LINKS) ? { v:plain(xlFlagged(b[k])), s:'link', link:portal(b[k].id) }
+        : k === XL_MAX_LINKS && b.length > XL_MAX_LINKS ? { v:`+${b.length - XL_MAX_LINKS} more, see the app`, s:'na' } : { v:'', s:'na' }),
+      { v:'', s:'question' }]);
     if (edge) group[group.length - 1] = group[group.length - 1].map(cell => ({ ...cell, edge }));
-    // Question and severity span the answer row and its resource rows.
+    // Question, severity and comment span the answer row and its resource rows.
     const top = HEAD + 1 + owner.length;
-    if (group.length > 1) merges.push(`D${top}:D${top + group.length - 1}`, `E${top}:E${top + group.length - 1}`);
+    if (group.length > 1) merges.push(...['D', 'E', last].map(col => `${col}${top}:${col}${top + group.length - 1}`));
     for (const r of group) { rows.push(r); owner.push(c); }
   });
   // Merge A, B, C over runs of rows whose block is the same (key = this column plus the ones left of it).
@@ -757,7 +894,7 @@ function exportXlsx() {
   }
   const blob = X.build({
     name: 'Audit',
-    cols: [8, 16.7, 19.6, 50.7, 10, ...data.envs.map(() => 46)],
+    cols: [8, 16.7, 19.6, 50.7, 10, ...data.envs.map(() => 46), 40],
     rows, merges,
     heights: { 0: 32 },                     // banner row
     freeze: { row: HEAD, col: 4 },          // header row and the question column stay in view
@@ -768,12 +905,12 @@ function exportXlsx() {
 
 function exportCsv() {
   const q = csvQ;
-  const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Severity', 'Status', 'Audit Answers', 'Resource', 'Flagged', 'Detail', 'Resource Link'].map(q).join(',')];
+  const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Severity', 'Status', 'Audit Answers', 'Resource', 'Flagged', 'Detail', 'Resource Link', 'Risk accepted', 'Comment'].map(q).join(',')];
   for (const c of data.checks) for (const env of data.envs) {
     const r = c.results[env.key];
     const head = [c.parameter, c.category, c.resource, c.question, env.key + ' (' + env.rg + ')', c.severity, r.status, r.answer];
     for (const i of r.items.length ? r.items : [null])
-      lines.push([...head, ...(i ? [i.name, i.bad ? 'yes' : 'no', i.detail, portal(i.id)] : ['', '', '', ''])].map(q).join(','));
+      lines.push([...head, ...(i ? [i.name, i.bad ? 'yes' : 'no', i.detail, portal(i.id), i.risk?.state === 'accepted' ? i.risk.reason : ''] : ['', '', '', '', '']), cmtOf(c.id)].map(q).join(','));
   }
   downloadBlob(new Blob(['﻿' + lines.join('\r\n')], { type:'text/csv' }), fileStem() + '.csv');
 }
