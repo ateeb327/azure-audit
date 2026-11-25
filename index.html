@@ -189,6 +189,10 @@
   .nm .link { fill:none; stroke:var(--muted); stroke-width:1.2; opacity:.7; } .nm .link.red { stroke:var(--bad); stroke-width:2; opacity:1; }
   .nm .link.amber { stroke:var(--warn); opacity:1; } .nm .link.pe { stroke-dasharray:3 3; }
   .nm .ghost { fill:none; stroke:var(--muted); stroke-dasharray:4 3; }
+  .nm .chip, .nm .link { transition:opacity .15s; }
+  .nm.focus .chip:not(.hi), .nm.focus .link:not(.hi) { opacity:.18; }
+  .nm .link.hi { stroke-width:2.5; opacity:1; }
+  @media (prefers-reduced-motion: reduce) { .nm .chip, .nm .link { transition:none; } }
   .nm-info { padding:0 12px 12px; } .nm-info:empty { display:none; }
   .nm-info h4 { margin:8px 0 4px; } .nm-info ul { margin:4px 0; padding-left:18px; }
   /* Under a flagged resource in an open cell: its risk acceptance, or the link to accept it. */
@@ -786,7 +790,6 @@ const KIND_LABEL = { vm:'Virtual machine', vmss:'Scale set', nic:'Network interf
   appgw:'Application gateway', nat:'NAT gateway', pip:'Public IP', storage:'Storage account', sql:'SQL server', kv:'Key vault', acr:'Container registry',
   ai:'AI / Cognitive Services', subnet:'Subnet' };
 const EXPOSURE = { red:'reachable from the internet', amber:'public, limited', grey:'private' };
-const curve = (x1, y1, x2, y2) => `M${x1} ${y1} C${x1 + 40} ${y1}, ${x2 - 40} ${y2}, ${x2} ${y2}`;
 
 function renderNetwork() {
   if (!data?.topology) return;
@@ -797,13 +800,26 @@ function renderNetwork() {
   if ($('nSvg').disabled) { $('nMap').innerHTML = '<p class="muted" style="padding:12px">Nothing network-related in this resource group.</p>'; $('nInfo').innerHTML = ''; return; }
 
   nNodes = [];
-  const base = [], links = [], chips = [], pos = new Map(); // pos: lowercased id -> chip box
+  const base = [], links = [], chips = [], pos = new Map(); // pos: lowercased id -> chip box and node index
   const chip = (node, x, y, w, label) => {
     const i = nNodes.push(node) - 1;
-    if (!pos.has(String(node.id).toLowerCase())) pos.set(String(node.id).toLowerCase(), { x, y, w });
+    if (!pos.has(String(node.id).toLowerCase())) pos.set(String(node.id).toLowerCase(), { x, y, w, i });
     chips.push(`<g class="chip ${node.exposure || 'grey'} ${nState.sel === i ? 'sel' : ''}" data-i="${i}" tabindex="0" role="button" aria-label="${esc(node.name)}, ${esc(EXPOSURE[node.exposure] || '')}">` +
       `<title>${esc(node.name)}: ${esc(node.why || '')}</title><rect x="${x}" y="${y}" width="${w}" height="${NM.chipH}" rx="5"/><text x="${x + 8}" y="${y + 17}">${esc(fit(label, w - 14))}</text></g>`);
+    return i;
   };
+  // Lines only run left to right: straight when both ends share a row, else right-angled through a
+  // vertical channel at x = cx (each line gets its own channel lane, so lines never lie on top of each other).
+  const route = (x1, y1, x2, y2, cx) => {
+    if (Math.abs(y1 - y2) < 1) return `M${x1} ${y1} H${x2}`;
+    const r = Math.min(6, Math.abs(y2 - y1) / 2), s = y2 > y1 ? 1 : -1;
+    return `M${x1} ${y1} H${cx - r} Q${cx} ${y1} ${cx} ${y1 + s * r} V${y2 - s * r} Q${cx} ${y2} ${cx + r} ${y2} H${x2}`;
+  };
+  const link = (cls, d, why, a, b) => links.push(`<path class="link ${cls}" data-ends="${a} ${b}" d="${d}"><title>${esc(why)}</title></path>`);
+  // Lanes inside a subnet: what the internet reaches on the left (next to the public IPs),
+  // private endpoints on the right (next to their targets), everything else in the middle.
+  const facing = new Set(t.internet.map(p => String(p.target || '').toLowerCase()));
+  const laneOf = it => it.kind === 'pe' ? 2 : (it.kind === 'appgw' || facing.has(String(it.id).toLowerCase())) ? 0 : 1;
   base.push(`<text class="col-t" x="${NM.inet.x}" y="22">Internet (public IPs)</text><text class="col-t" x="${NM.vnet.x}" y="22">VNets and subnets</text><text class="col-t" x="${NM.paas.x}" y="22">PaaS outside VNets</text>`);
 
   // Middle column: VNets, their subnets, and what sits in each subnet.
@@ -814,7 +830,10 @@ function renderNetwork() {
     base.push(`<text x="${x + 12}" y="${y + 21}" font-weight="600">${esc(fit(v.name, 360))}</text><text class="mut" x="${x + w - 12}" y="${y + 21}" text-anchor="end">${esc(fit(v.prefixes, 220))}</text>`);
     y += 32;
     for (const s of v.subnets) {
-      const sx = x + 12, sw = w - 24, cols = 3, cw = (sw - 16 - (cols - 1) * 8) / cols, rows = Math.ceil(s.items.length / cols);
+      const sx = x + 12, sw = w - 24, cw = (sw - 16 - 2 * 8) / 3;
+      const lanes = [[], [], []];
+      for (const it of s.items) lanes[laneOf(it)].push(it);
+      const rows = Math.max(...lanes.map(l => l.length));
       const h = 26 + (rows ? rows * (NM.chipH + NM.gap) + 2 : 0);
       const risky = s.noNsg || s.nsg?.open.length;
       const why = s.noNsg ? 'no NSG on this subnet' : s.nsg ? (s.nsg.open.length ? s.nsg.open.join('; ') : `NSG ${s.nsg.name}, no rule open to any source`) : 'no NSG needed for this subnet type';
@@ -824,7 +843,7 @@ function renderNetwork() {
         `<text x="${sx + 10}" y="${y + 17}" font-weight="600">${esc(fit(s.name, 220))}</text>` +
         `<text class="mut" x="${sx + 10 + nameW}" y="${y + 17}">${esc(fit(s.prefix + (s.delegation ? ', ' + s.delegation : ''), sw - nameW - 230))}</text>` +
         `<text class="${risky ? 'bad-t' : 'mut'}" x="${sx + sw - 10}" y="${y + 17}" text-anchor="end">${esc(s.nsg ? fit('NSG ' + s.nsg.name, 150) + (s.nsg.open.length ? ', open to any source' : '') : s.noNsg ? 'no NSG' : '')}</text></g>`);
-      s.items.forEach((it, k) => chip(it, sx + 8 + (k % cols) * (cw + 8), y + 26 + Math.floor(k / cols) * (NM.chipH + NM.gap), cw, it.label));
+      lanes.forEach((l, k) => l.forEach((it, r) => chip(it, sx + 8 + k * (cw + 8), y + 26 + r * (NM.chipH + NM.gap), cw, it.label)));
       y += h + 6;
     }
     if (v.peerings.length) {
@@ -836,28 +855,39 @@ function renderNetwork() {
     y += 14;
   }
 
-  // Left column: public IPs, placed next to what they reach when possible.
-  let iy = NM.top;
-  const inet = t.internet.map(p => ({ p, ty: pos.get(String(p.target || '').toLowerCase())?.y ?? Infinity })).sort((a, b) => a.ty - b.ty);
-  for (const { p, ty } of inet) {
-    const cy = Math.max(iy, Number.isFinite(ty) ? ty : iy);
-    chip(p, NM.inet.x, cy, NM.inet.w, `${p.name}${p.ip ? '  ' + p.ip : ''}`);
-    const to = pos.get(String(p.target || '').toLowerCase());
-    if (to) links.push(`<path class="link ${p.exposure}" d="${curve(NM.inet.x + NM.inet.w, cy + 13, to.x, to.y + 13)}"><title>${esc(p.why)}</title></path>`);
+  // Left column: public IPs, each on the row of what it reaches when it can be.
+  // Channel between the column and the VNets: x 240 to 268.
+  let iy = NM.top, lane = 0;
+  const inet = t.internet.map(p => ({ p, to: pos.get(String(p.target || '').toLowerCase()) }))
+    .sort((a, b) => (a.to?.y ?? Infinity) - (b.to?.y ?? Infinity));
+  for (const { p, to } of inet) {
+    const cy = Math.max(iy, to ? to.y : iy);
+    const i = chip(p, NM.inet.x, cy, NM.inet.w, `${p.name}${p.ip ? '  ' + p.ip : ''}`);
+    if (to) { const straight = cy === to.y;
+      link(p.exposure, route(NM.inet.x + NM.inet.w, cy + 13, to.x, to.y + 13, 244 + (straight ? 0 : lane++ % 6) * 4), p.why, i, to.i); }
     iy = cy + NM.chipH + 10;
   }
   if (!t.internet.length) base.push(`<text class="mut" x="${NM.inet.x}" y="${NM.top + 16}">No public IP.</text>`);
 
-  // Right column: PaaS endpoints, placed next to their private endpoints when possible.
-  let py = NM.top;
-  const peOf = id => nNodes.filter(n => n.kind === 'pe' && n.target === String(id).toLowerCase());
-  const paas = t.paas.map(p => ({ p, ty: Math.min(...peOf(p.id).map(n => pos.get(String(n.id).toLowerCase()).y), Infinity) })).sort((a, b) => a.ty - b.ty);
-  for (const { p, ty } of paas) {
-    const cy = Math.max(py, Number.isFinite(ty) ? ty : py);
-    chip(p, NM.paas.x, cy, NM.paas.w, `${p.name} (${p.kind === 'appenv' ? 'apps' : p.kind})`);
-    for (const n of peOf(p.id)) { const from = pos.get(String(n.id).toLowerCase());
-      links.push(`<path class="link pe" d="${curve(from.x + from.w, from.y + 13, NM.paas.x, cy + 13)}"><title>${esc(n.why)}</title></path>`); }
+  // Right column: PaaS with private endpoints first, each on the row of its first endpoint when it can be;
+  // then the ones with none. Channel between the VNets and the column: x 926 to 962.
+  let py = NM.top; lane = 0;
+  const pesOf = id => [...pos.values()].filter(b => nNodes[b.i].kind === 'pe' && nNodes[b.i].target === String(id).toLowerCase()).sort((a, b) => a.y - b.y);
+  const paas = t.paas.map(p => ({ p, pes: pesOf(p.id) }));
+  const withPe = paas.filter(x => x.pes.length).sort((a, b) => a.pes[0].y - b.pes[0].y), noPe = paas.filter(x => !x.pes.length);
+  const paasChip = ({ p, pes }) => {
+    const cy = Math.max(py, pes.length ? pes[0].y : py);
+    const i = chip(p, NM.paas.x, cy, NM.paas.w, `${p.name} (${p.kind === 'appenv' ? 'apps' : p.kind})`);
+    for (const b of pes) { const straight = b.y === cy;
+      link('pe', route(b.x + b.w, b.y + 13, NM.paas.x, cy + 13, 930 + (straight ? 0 : lane++ % 8) * 4), nNodes[b.i].why, b.i, i); }
     py = cy + NM.chipH + 10;
+  };
+  withPe.forEach(paasChip);
+  if (noPe.length) {
+    if (withPe.length) py += 8;
+    base.push(`<text class="col-t" x="${NM.paas.x}" y="${py + 12}">No private endpoint</text>`);
+    py += 22;
+    noPe.forEach(paasChip);
   }
   if (!t.paas.length) base.push(`<text class="mut" x="${NM.paas.x}" y="${NM.top + 16}">Nothing outside the VNets.</text>`);
 
@@ -879,6 +909,17 @@ function renderNetInfo() {
 $('nMap').onclick = e => { const g = e.target.closest('[data-i]'); if (!g) return; nState.sel = +g.dataset.i; renderNetwork(); };
 $('nMap').onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-i]')) { e.preventDefault(); e.target.closest('[data-i]').dispatchEvent(new MouseEvent('click', { bubbles:true })); } };
 $('nRg').onchange = e => { nState.rg = e.target.value; nState.sel = null; renderNetwork(); };
+// Hover (or keyboard focus) on a box: its lines and the boxes at their other ends stay, the rest fades.
+function netFocus(g) {
+  const svg = $('nMap').querySelector('svg'); if (!svg) return;
+  svg.querySelectorAll('.hi').forEach(x => x.classList.remove('hi'));
+  const i = g?.dataset.i, ls = i == null ? [] : [...svg.querySelectorAll('.link')].filter(l => l.dataset.ends.split(' ').includes(i));
+  svg.classList.toggle('focus', ls.length > 0);
+  for (const l of ls) { l.classList.add('hi'); for (const j of l.dataset.ends.split(' ')) svg.querySelector(`[data-i="${j}"]`)?.classList.add('hi'); }
+}
+$('nMap').onmouseover = e => netFocus(e.target.closest('.chip'));
+$('nMap').onmouseleave = () => netFocus(null);
+$('nMap').addEventListener('focusin', e => netFocus(e.target.closest('.chip')));
 // Standalone SVG: the page's theme colours are copied onto each element, since the file has no stylesheet.
 $('nSvg').onclick = () => {
   const svg = $('nMap').querySelector('svg'); if (!svg) return;
