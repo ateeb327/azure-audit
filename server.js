@@ -414,6 +414,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     return fs.createReadStream(path.join(__dirname, 'index.html')).pipe(res);
   }
+  // The page's Excel writer. One fixed file name: no path from the URL ever reaches the disk.
+  if (url.pathname === '/xlsx.js') {
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+    return fs.createReadStream(path.join(__dirname, 'xlsx.js')).pipe(res);
+  }
   const route = routes[url.pathname];
   if (!route) return res.writeHead(404).end('not found');
   try {

@@ -54,6 +54,14 @@
   .pick-foot { display:flex; align-items:center; gap:8px; padding:10px 12px; border-top:1px solid var(--line); }
   .pick-foot span { color:var(--muted); margin-right:auto; }
   #aQ { width:300px; max-width:45vw; font-weight:400; }
+  .dl { position:relative; display:inline-block; }
+  #dlBtn { display:inline-flex; align-items:center; gap:6px; font-weight:400; }
+  #dlMenu { position:absolute; right:0; top:calc(100% + 6px); width:300px; display:grid; padding:6px; z-index:20; background:var(--panel);
+    border:1px solid var(--line); border-radius:10px; box-shadow:0 12px 32px rgba(15,18,22,.16), 0 2px 6px rgba(15,18,22,.08); }
+  #dlMenu[hidden] { display:none; }
+  #dlMenu button { border:none; background:none; text-align:left; padding:8px 10px; border-radius:6px; display:grid; gap:2px; font-weight:400; }
+  #dlMenu button:hover, #dlMenu button:focus-visible { background:var(--bg); }
+  #dlMenu small { color:var(--muted); font-size:12px; }
   mark { background:#fff1a8; color:inherit; border-radius:2px; padding:0 1px; }
   @media (prefers-color-scheme: dark) { mark { background:#5c4b00; } }
   nav { display:flex; gap:4px; padding:10px 16px 0; }
@@ -187,7 +195,11 @@
 <main id="audit" hidden>
   <div class="tiles" id="aTiles"></div>
   <div class="panel">
-    <h2><span id="aTitle">Audit questions</span><span class="right"><input id="aQ" type="search" placeholder="Search questions, answers, resources  ( / )" aria-label="Search audit questions" autocomplete="off"> <button id="csv" disabled>Export CSV</button></span></h2>
+    <h2><span id="aTitle">Audit questions</span><span class="right"><input id="aQ" type="search" placeholder="Search questions, answers, resources  ( / )" aria-label="Search audit questions" autocomplete="off"> <span class="dl"><button id="dlBtn" aria-haspopup="menu" aria-expanded="false" disabled>Download <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <span id="dlMenu" role="menu" hidden>
+        <button role="menuitem" data-dl="xlsx"><b>Excel (.xlsx)</b><small>Formatted audit sheet: one row per question, colours, merged blocks</small></button>
+        <button role="menuitem" data-dl="csv"><b>CSV</b><small>Plain data: one row per resource, for filtering and scripts</small></button>
+      </span></span></span></h2>
     <div id="aRows"><p class="muted" style="padding:12px">No audit run yet.</p></div>
   </div>
 </main>
@@ -208,6 +220,7 @@
   <div class="panel"><h2><span id="cTitle">Resources</span><span class="muted" id="cTotals"></span><span class="right"><input id="cQ" placeholder="filter name or type"></span></h2><div id="cRows"></div></div>
 </main>
 
+<script src="/xlsx.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -659,7 +672,7 @@ function renderAudit() {
   }
   if (!shown.length) html += `<tr><td colspan="${envs.length + 1}" class="muted">${terms.length ? `No question matches “${esc(aState.q)}”. Esc clears the search.` : 'Nothing with this status.'}</td></tr>`;
   $('aRows').innerHTML = html + '</table>';
-  $('csv').disabled = false;
+  $('dlBtn').disabled = false;
 }
 
 $('aTiles').onclick = e => { const b = e.target.closest('[data-s]'); if (b) { aState.status = b.dataset.s; renderAudit(); } };
@@ -675,7 +688,73 @@ $('aRows').onclick = e => {
 // Every cell is a single line, so Excel rows stay one line high and can be filtered.
 // A question with no resources still gets one row per environment.
 // Flagged = yes when that resource is what breaks the rule.
-$('csv').onclick = () => {
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const fileStem = () => 'azure-audit-' + ($('sub').selectedOptions[0]?.text || 'subscription').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') +
+  '-' + new Date().toISOString().slice(0, 10);
+
+// Excel: the audit sheet the way the client workbook looks. One row per question, one column per resource group.
+// Parameter / Category / Resources are merged down over their block. Each answer cell is coloured by status
+// and lists up to 10 flagged resources. Exports every question (the search and status filter do not apply).
+const XL_STATUS = { fail:'FAIL', error:'ERROR', review:'REVIEW', pass:'PASS', info:'INFO', na:'N/A', loading:'LOADING' };
+const XL_STYLE = { fail:'fail', error:'error', review:'review', pass:'pass' };
+function exportXlsx() {
+  const X = window.Xlsx;
+  const sub = $('sub').selectedOptions[0]?.text || '';
+  const width = 5 + data.envs.length;
+  const when = new Date(data.fetchedAt).toLocaleString(undefined, { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
+  const rows = [
+    [{ v:`Azure Security Audit — ${sub}`, s:'title' }],
+    [{ v:`Resource groups: ${data.envs.map(e => e.rg).join(', ')} · Data from ${when} · Read-only scan, generated by Azure Audit`, s:'meta' }],
+    [],
+    // Band over the resource-group columns, so the answer columns read as one group.
+    [null, null, null, null, null, ...data.envs.map((_, i) => ({ v:i ? '' : 'Resource groups', s:'band' }))],
+    ['Parameter', 'Category', 'Resources', 'Audit Questions', 'Severity', ...data.envs.map(e => e.key === e.rg ? e.rg : `${e.key} (${e.rg})`)].map(v => ({ v, s:'header' })),
+  ];
+  const HEAD = rows.length; // data starts on the row after this (1-based)
+  const merges = [`A1:${X.col(width - 1)}1`, `A2:${X.col(width - 1)}2`];
+  if (data.envs.length > 1) merges.push(`F${HEAD - 1}:${X.col(width - 1)}${HEAD - 1}`);
+  // Last row of each category (or parameter) block gets a thick bottom border across the row.
+  const catKey = c => c.parameter + '\u0000' + c.category;
+  data.checks.forEach((c, n) => {
+    const end = n === data.checks.length - 1 || catKey(data.checks[n + 1]) !== catKey(c);
+    const sev = ['High', 'Medium', 'Low'].includes(c.severity) ? c.severity : 'None';
+    const row = [
+      { v:c.parameter, s:'block' }, { v:c.category, s:'block' }, { v:c.resource, s:'block' },
+      { v:c.question, s:'question' },
+      { v:sev === 'None' ? (c.severity === 'Unknown' ? 'Unknown' : '—') : sev, s:sev },
+      ...data.envs.map(e => {
+        const r = c.results[e.key], bad = r.items.filter(i => i.bad);
+        const flagged = bad.length ? `\nFlagged: ${bad.slice(0, 10).map(i => i.name).join(', ')}${bad.length > 10 ? ` (+${bad.length - 10} more)` : ''}` : '';
+        return { v:`${XL_STATUS[r.status] || r.status.toUpperCase()} — ${r.answer}${flagged}`, s:XL_STYLE[r.status] || 'na' };
+      }),
+    ];
+    rows.push(end ? row.map(cell => ({ ...cell, end:true })) : row);
+  });
+  // Merge a column over runs of equal keys (key = this column plus the columns left of it).
+  const keyOf = (c, upTo) => [c.parameter, c.category, c.resource].slice(0, upTo + 1).join('\u0000');
+  for (let k = 0; k < 3; k++) {
+    let start = 0;
+    for (let i = 1; i <= data.checks.length; i++) {
+      if (i < data.checks.length && keyOf(data.checks[i], k) === keyOf(data.checks[start], k)) continue;
+      if (i - start > 1) merges.push(`${X.col(k)}${HEAD + 1 + start}:${X.col(k)}${HEAD + i}`);
+      start = i;
+    }
+  }
+  const blob = X.build({
+    name: 'Audit',
+    cols: [14.7, 16.7, 19.6, 50.7, 10, ...data.envs.map(() => 46)],
+    rows, merges,
+    freeze: { row: HEAD, col: 4 },          // header row and the question column stay in view
+    filter: `A${HEAD}:${X.col(width - 1)}${HEAD + data.checks.length}`,
+  });
+  downloadBlob(blob, fileStem() + '.xlsx');
+}
+
+function exportCsv() {
   const q = csvQ;
   const lines = [['Parameter', 'Category', 'Resources', 'Audit Questions', 'Environment', 'Severity', 'Status', 'Audit Answers', 'Resource', 'Flagged', 'Detail', 'Resource Link'].map(q).join(',')];
   for (const c of data.checks) for (const env of data.envs) {
@@ -684,11 +763,18 @@ $('csv').onclick = () => {
     for (const i of r.items.length ? r.items : [null])
       lines.push([...head, ...(i ? [i.name, i.bad ? 'yes' : 'no', i.detail, portal(i.id)] : ['', '', '', ''])].map(q).join(','));
   }
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type:'text/csv' }));
-  a.download = 'azure-audit-' + new Date().toISOString().slice(0, 10) + '.csv';
-  a.click(); URL.revokeObjectURL(a.href);
+  downloadBlob(new Blob(['﻿' + lines.join('\r\n')], { type:'text/csv' }), fileStem() + '.csv');
+}
+
+const dlOpen = open => { $('dlMenu').hidden = !open; $('dlBtn').setAttribute('aria-expanded', String(open)); };
+$('dlBtn').onclick = () => { dlOpen($('dlMenu').hidden); if (!$('dlMenu').hidden) $('dlMenu').querySelector('button').focus(); };
+$('dlMenu').onclick = e => {
+  const b = e.target.closest('[data-dl]'); if (!b) return;
+  dlOpen(false);
+  b.dataset.dl === 'xlsx' ? exportXlsx() : exportCsv();
 };
+document.addEventListener('click', e => { if (!$('dlMenu').hidden && !e.target.closest('.dl')) dlOpen(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('dlMenu').hidden) { dlOpen(false); $('dlBtn').focus(); } });
 
 // ---------- suspected tab ----------
 // Resources that look orphaned, for the whole subscription (rules live in suspects.js).
