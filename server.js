@@ -27,6 +27,7 @@ const { exec } = require('child_process');
 const { TYPES, runChecks, defenderRows } = require('./checks');
 const { SUSPECT_TYPES, findSuspects } = require('./suspects');
 const { USAGE_RULES, judge, idInfo } = require('./usage');
+const { buildTopology } = require('./topology');
 const { PG_SETTINGS, STORAGE_METRICS, PG_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows } = require('./dbsettings');
 
 const PORT = Number(process.env.PORT) || 4173;
@@ -433,6 +434,7 @@ async function audit(params) {
     ],
     suspects: findSuspects([...data.net, ...data.extra]), // whole subscription
     rows: data.all.filter((r) => wanted.has(lower(r.resourceGroup))),
+    topology: buildTopology(data.net, envs), // network map, one per resource group
     created,
     fetchedAt: data.fetchedAt,
     ms: Date.now() - t0,
@@ -465,7 +467,7 @@ const server = http.createServer(async (req, res) => {
     return fs.createReadStream(path.join(__dirname, 'index.html')).pipe(res);
   }
   // The page's Excel writer and risk rules. Fixed file names: no path from the URL ever reaches the disk.
-  const script = { '/xlsx.js': 'xlsx.js', '/risk.js': 'risk.js' }[url.pathname];
+  const script = { '/xlsx.js': 'xlsx.js', '/risk.js': 'risk.js', '/history.js': 'history.js' }[url.pathname];
   if (script) {
     res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
     return fs.createReadStream(path.join(__dirname, script)).pipe(res);

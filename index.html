@@ -164,6 +164,33 @@
   #cmtPop .acts { display:flex; gap:8px; align-items:center; }
   #cmtPop .acts small { color:var(--muted); margin-right:auto; font-size:12px; }
   #cmtPop button:disabled { opacity:.45; cursor:not-allowed; }
+  /* Since last audit: change tags (outlined, so they never compete with the status badge) and trend lines. */
+  .chg { display:inline-block; padding:0 6px; border-radius:10px; font-size:11px; font-weight:600; margin-right:4px; border:1px solid currentColor; text-transform:uppercase; }
+  .chg.new, .chg.worse { color:var(--bad); } .chg.fixed, .chg.better { color:var(--ok); }
+  .diff-stats { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:12px; }
+  .stat-btn { display:flex; gap:6px; align-items:baseline; }
+  .stat-btn b { font-size:18px; } .stat-btn.on { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  .stat-btn.new b, .stat-btn.worse b { color:var(--bad); } .stat-btn.fixed b, .stat-btn.better b { color:var(--ok); }
+  .spark { vertical-align:middle; margin-left:6px; color:var(--accent); }
+  /* Network map. Colours come from the theme tokens, so the map follows light and dark mode. */
+  #nRg { font-weight:400; }
+  .nm-legend { display:flex; flex-wrap:wrap; gap:12px; font-weight:400; font-size:13px; color:var(--muted); }
+  .nm-legend span { display:inline-flex; align-items:center; gap:6px; }
+  .nm-key { width:12px; height:12px; border-radius:3px; border:1.5px solid; display:inline-block; }
+  .nm-key.red, .nm .red > rect { stroke:var(--bad); fill:var(--bad-bg); } .nm-key.red { border-color:var(--bad); background:var(--bad-bg); }
+  .nm-key.amber, .nm .amber > rect { stroke:var(--warn); fill:var(--warn-bg); } .nm-key.amber { border-color:var(--warn); background:var(--warn-bg); }
+  .nm-key.grey, .nm .grey > rect { stroke:var(--line); fill:var(--panel); } .nm-key.grey { border-color:var(--line); background:var(--panel); }
+  #nMap { overflow-x:auto; padding:8px 12px; }
+  .nm { display:block; min-width:900px; width:100%; height:auto; font:12px system-ui,Segoe UI,sans-serif; }
+  .nm text { fill:var(--text); } .nm .mut { fill:var(--muted); } .nm .bad-t { fill:var(--bad); } .nm .col-t { fill:var(--muted); font-weight:600; }
+  .nm .vnet { fill:var(--bg); stroke:var(--line); } .nm .sub { fill:var(--panel); stroke:var(--line); }
+  .nm .sub.nonsg { stroke:var(--bad); stroke-dasharray:4 3; }
+  .nm .chip { cursor:pointer; } .nm .chip > rect { stroke-width:1.5; } .nm .chip:hover > rect, .nm .chip.sel > rect { stroke-width:2.5; }
+  .nm .link { fill:none; stroke:var(--muted); stroke-width:1.2; opacity:.7; } .nm .link.red { stroke:var(--bad); stroke-width:2; opacity:1; }
+  .nm .link.amber { stroke:var(--warn); opacity:1; } .nm .link.pe { stroke-dasharray:3 3; }
+  .nm .ghost { fill:none; stroke:var(--muted); stroke-dasharray:4 3; }
+  .nm-info { padding:0 12px 12px; } .nm-info:empty { display:none; }
+  .nm-info h4 { margin:8px 0 4px; } .nm-info ul { margin:4px 0; padding-left:18px; }
   /* Under a flagged resource in an open cell: its risk acceptance, or the link to accept it. */
   .risk { font-size:13px; color:var(--muted); margin:2px 0 4px; }
   .risk.ok { color:var(--text); }
@@ -195,10 +222,12 @@
   <button data-tab="audit">Audit</button>
   <button data-tab="suspect">Suspected</button>
   <button data-tab="compare">Compare</button>
+  <button data-tab="network">Network</button>
 </nav>
 
 <main id="overview">
   <div class="bands wide" id="oTiles"></div>
+  <div class="panel wide"><h2><span>Since last audit</span> <span class="muted" id="oDiffSince"></span></h2><div id="oDiff"></div></div>
   <div class="panel wide"><h2>Fix first <span class="muted">Highest severity first, then most groups affected. Click a row to open it in Audit.</span></h2><div id="oTop"></div></div>
   <div class="panel"><h2>Failed checks per resource group</h2><div id="oEnv"><p class="muted" style="padding:12px">No audit run yet.</p></div></div>
   <div class="panel"><h2>Failed checks per category</h2><div id="oCat"></div></div>
@@ -239,8 +268,20 @@
   <div class="panel"><h2><span id="cTitle">Resources</span><span class="muted" id="cTotals"></span><span class="right"><input id="cQ" placeholder="filter name or type"></span></h2><div id="cRows"></div></div>
 </main>
 
+<main id="network" hidden>
+  <div class="panel wide">
+    <h2><span>Network map</span>
+      <select id="nRg" aria-label="Resource group to draw"></select>
+      <span class="nm-legend"><span><i class="nm-key red"></i>reachable from the internet</span><span><i class="nm-key amber"></i>public, limited</span><span><i class="nm-key grey"></i>private</span></span>
+      <span class="right"><button id="nSvg" disabled>Download SVG</button></span></h2>
+    <div id="nMap"><p class="muted" style="padding:12px">No audit run yet.</p></div>
+    <div id="nInfo" class="nm-info" aria-live="polite"></div>
+  </div>
+</main>
+
 <script src="/xlsx.js"></script>
 <script src="/risk.js"></script>
+<script src="/history.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -357,13 +398,13 @@ async function run(refresh) {
     // Every group ticked: ask for "all" instead of sending a very long list of names.
     const which = rgs.length === rgList.length ? 'all=1' : 'rgs=' + rgs.map(encodeURIComponent).join(',');
     data = await api(`/api/audit?sub=${encodeURIComponent(sub)}&${which}${refresh ? '&refresh=1' : ''}`);
-    data.sub = sub; loadNotes(); applyRisks();
+    data.sub = sub; loadNotes(); applyRisks(); trackRun(false);
     $('meta').textContent = 'Data from ' + new Date(data.fetchedAt).toLocaleString(undefined, { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     $('meta').title = `Loaded in ${data.ms} ms`;
     aState.open.clear(); cState.open.clear(); cState.type = null;
     cost = null; costErr = ''; usage = null; usageErr = '';
     buildCompare(data);
-    renderOverview(); renderAudit(); renderSuspects(); renderCompare();
+    renderOverview(); renderAudit(); renderSuspects(); renderCompare(); renderNetwork();
     loadCost(sub, refresh); // slow (3-5 s), so not awaited: the audit shows first, cost fills in after
     loadDb(sub, which, refresh); // same: database settings rows show "loading" until this answers
   } catch (e) { fail(e); }
@@ -384,6 +425,7 @@ async function loadDb(sub, which, refresh) {
   const byId = new Map(rows.map(c => [c.id, c]));
   data.checks = data.checks.map(c => byId.get(c.id) || c);
   applyRisks();
+  trackRun(true); // the run is complete now: keep it for the next comparison
   renderOverview(); renderAudit();
 }
 
@@ -416,7 +458,7 @@ $('run').onclick = () => run(false);
 $('refresh').onclick = () => run(true);
 function showTab(tab) {
   for (const x of document.querySelectorAll('nav button')) x.classList.toggle('on', x.dataset.tab === tab);
-  for (const t of ['overview', 'audit', 'suspect', 'compare']) $(t).hidden = t !== tab;
+  for (const t of ['overview', 'audit', 'suspect', 'compare', 'network']) $(t).hidden = t !== tab;
 }
 document.querySelector('nav').onclick = e => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); };
 
@@ -487,18 +529,20 @@ function renderOverview() {
         <span class="note">${sus.filter(s => s.bills === 'yes').length} billing now, whole subscription</span></div>
     </section>`;
 
-  const chart = (m, sort) => {
+  // extra(label): optional markup after the counts (the trend line per resource group).
+  const chart = (m, sort, extra = () => '') => {
     const rows = [...m].filter(([, t]) => !sort || fails(t) + t.review > 0); // categories: hide empty ones
     if (sort) rows.sort((a, b) => fails(b[1]) - fails(a[1]) || b[1].review - a[1].review);
     const max = Math.max(1, ...rows.map(([, t]) => fails(t) + t.review));
     return !rows.length ? '<p class="muted" style="padding:12px">Nothing failed.</p>' :
       `<div class="bars">${rows.map(([label, t]) => `<div class="bar-row"><span title="${esc(label)}">${esc(label)}</span>
         <div class="bar">${[...SEVS, 'review'].map(k => t[k] ? `<i class="sev-${k}" style="width:${t[k] / max * 100}%" title="${k}: ${t[k]}"></i>` : '').join('')}</div>
-        <span class="muted">${fails(t)} fail · ${t.review} review</span></div>`).join('')}</div>
+        <span class="muted">${fails(t)} fail · ${t.review} review ${extra(label)}</span></div>`).join('')}</div>
       <div class="legend">${[...SEVS, 'review'].map(k => `<span><i class="sev-${k}"></i>${k === 'review' ? 'needs review' : k}</span>`).join('')}</div>`;
   };
-  $('oEnv').innerHTML = chart(byEnv, false);
+  $('oEnv').innerHTML = chart(byEnv, false, rg => spark(data.trend?.[rg.toLowerCase()]));
   $('oCat').innerHTML = chart(byCat, true);
+  renderDiff();
 
   // Fix first: severity, then how many environments fail, then how many resources are flagged.
   const top = data.checks.map(c => {
@@ -667,6 +711,186 @@ function riskLine(c, env, i) {
   return `<div class="risk">Acceptance paused: creation times could not be read, so it is not counted.</div>`;
 }
 
+// ---------- since last audit ----------
+// Each complete run is kept in this browser and compared with the previous run of each resource group.
+//   localStorage 'audit.history.<subscription id>' = snapshots, oldest first (rules: history.js, tests: test/history.test.js)
+// Before the database rows arrive, the comparison is shown without saving (those rows are left out until then).
+let diff = {}, diffTag = new Map(), dState = { kind: null };
+const KINDS = [
+  { id:'fixed', label:'Fixed' }, { id:'better', label:'Better' }, { id:'new', label:'New fails' }, { id:'worse', label:'Worse' },
+];
+function trackRun(keep) {
+  if (!data) return;
+  let hist = read(notesKey('history')) || [];
+  const snap = AuditHistory.snapshot(data.checks, data.envs, data.fetchedAt);
+  if (keep) { hist = AuditHistory.add(hist, snap); save(notesKey('history'), hist); }
+  diff = AuditHistory.changes(hist, snap);
+  data.trend = Object.fromEntries(data.envs.map(e => [e.rg.toLowerCase(), AuditHistory.trend(keep ? hist : AuditHistory.add(hist, snap), e.rg)]));
+  diffTag = new Map();
+  for (const e of data.envs) for (const ch of diff[e.rg.toLowerCase()]?.list || []) diffTag.set(ch.id + '|' + e.key, ch.kind);
+}
+// Fail count per run, oldest first, as a small line. Hover shows the numbers.
+function spark(points) {
+  if (!points || points.length < 2) return '';
+  const w = 56, h = 14, max = Math.max(1, ...points.map(p => p.fails));
+  const xy = points.map((p, i) => `${(i / (points.length - 1) * (w - 2) + 1).toFixed(1)},${(h - 1 - p.fails / max * (h - 2)).toFixed(1)}`).join(' ');
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="fails per run: ${points.map(p => p.fails).join(', ')}"><title>fails per run, oldest first: ${points.map(p => p.fails).join(', ')}</title><polyline points="${xy}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+}
+function renderDiff() {
+  const groups = data.envs.map(e => ({ e, d: diff[e.rg.toLowerCase()] || { since:null, list:null } }));
+  const known = groups.filter(g => g.d.since);
+  if (!known.length) {
+    $('oDiffSince').textContent = '';
+    $('oDiff').innerHTML = '<p class="muted" style="padding:12px">First audit of these resource groups in this browser. Changes show from the next run.</p>';
+    return;
+  }
+  const sinces = [...new Set(known.map(g => g.d.since))];
+  $('oDiffSince').textContent = sinces.length === 1 ? 'compared with the run of ' + new Date(sinces[0]).toLocaleString(undefined, { day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' })
+    : "compared with each group's previous run";
+  const rows = known.flatMap(g => g.d.list.map(ch => ({ ...ch, env: g.e.key, c: data.checks.find(x => x.id === ch.id) }))).filter(r => r.c);
+  const count = k => rows.filter(r => r.kind === k).length;
+  const shown = rows.filter(r => !dState.kind || r.kind === dState.kind)
+    .sort((a, b) => KINDS.findIndex(k => k.id === a.kind) - KINDS.findIndex(k => k.id === b.kind) || sevRank(a.c.severity) - sevRank(b.c.severity));
+  const names = keys => keys.map(k => k.split('|').slice(1).join('|'));
+  const what = r => r.kind === 'worse' ? `newly flagged: ${names(r.added).join(', ')}` + (r.removed.length ? `; cleared: ${names(r.removed).join(', ')}` : '')
+    : r.kind === 'better' && r.removed.length ? `cleared: ${names(r.removed).join(', ')}` : r.kind === 'new' ? `flagged: ${names(r.added).join(', ')}` : r.c.results[r.env].answer;
+  const LIMIT = 25;
+  $('oDiff').innerHTML = `<div class="diff-stats">${KINDS.map(k => `<button class="stat-btn ${k.id} ${dState.kind === k.id ? 'on' : ''}" data-k="${k.id}"><b>${count(k.id)}</b>${k.label}</button>`).join('')}
+    ${groups.length > known.length ? `<span class="muted">${groups.length - known.length} group${groups.length - known.length === 1 ? '' : 's'} audited for the first time</span>` : ''}</div>` +
+    (!shown.length ? `<p class="muted" style="padding:0 12px 12px">${rows.length ? 'Nothing of this kind.' : 'No changes since the last run.'}</p>` :
+    '<table><tr><th>change</th><th>severity</th><th>finding</th><th>group</th><th class="area">what</th></tr>' +
+    shown.slice(0, LIMIT).map(r => { const s = SEVS.includes(r.c.severity) ? r.c.severity : 'Unknown';
+      return `<tr class="click" data-c="${esc(r.c.id)}" data-e="${esc(r.env)}"><td><span class="chg ${r.kind}">${esc(KINDS.find(k => k.id === r.kind).label.replace(' fails', ''))}</span></td>
+        <td><span class="sev"><i class="sev-${s}"></i>${esc(s === 'Unknown' ? 'Unrated' : s)}</span></td><td>${esc(r.c.question)}</td>
+        <td><span class="env">${esc(r.env)}</span></td><td class="muted area">${esc(what(r))}</td></tr>`; }).join('') + '</table>' +
+    (shown.length > LIMIT ? `<p class="muted" style="padding:0 12px 12px">and ${shown.length - LIMIT} more. Filter by kind above.</p>` : ''));
+}
+$('oDiff').onclick = e => {
+  const k = e.target.closest('[data-k]');
+  if (k) { dState.kind = dState.kind === k.dataset.k ? null : k.dataset.k; renderDiff(); return; }
+  const r = e.target.closest('tr[data-c]'); if (!r) return;
+  aState.status = 'all'; aState.open.add(r.dataset.c + '|' + r.dataset.e);
+  renderAudit(); showTab('audit');
+  [...document.querySelectorAll('#aRows tr[data-c]')].find(t => t.dataset.c === r.dataset.c)?.scrollIntoView({ block:'center' });
+};
+
+// ---------- network map ----------
+// One drawing per resource group, from data.topology (built by topology.js on the server, with the
+// same exposure rules as the checks). Fixed grid, no library: Internet | VNets and subnets | PaaS outside VNets.
+// Links: public IP -> what it reaches (red when that thing is reachable), private endpoint -> its target (dashed).
+const NM = { inet:{ x:12, w:220 }, vnet:{ x:280, w:640 }, paas:{ x:968, w:230 }, W:1210, chipH:26, gap:6, top:44 };
+const nState = { rg:null, sel:null };
+let nNodes = [];
+const fit = (s, px) => { s = String(s ?? ''); const n = Math.max(3, Math.floor(px / 6.6)); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+const KIND_LABEL = { vm:'Virtual machine', vmss:'Scale set', nic:'Network interface', pe:'Private endpoint', pg:'Postgres', appenv:'Container Apps environment',
+  appgw:'Application gateway', nat:'NAT gateway', pip:'Public IP', storage:'Storage account', sql:'SQL server', kv:'Key vault', acr:'Container registry',
+  ai:'AI / Cognitive Services', subnet:'Subnet' };
+const EXPOSURE = { red:'reachable from the internet', amber:'public, limited', grey:'private' };
+const curve = (x1, y1, x2, y2) => `M${x1} ${y1} C${x1 + 40} ${y1}, ${x2 - 40} ${y2}, ${x2} ${y2}`;
+
+function renderNetwork() {
+  if (!data?.topology) return;
+  if (!data.envs.some(e => e.key === nState.rg)) { nState.rg = (data.envs.find(e => data.topology[e.key]?.vnets.length) || data.envs[0]).key; nState.sel = null; }
+  $('nRg').innerHTML = data.envs.map(e => `<option value="${esc(e.key)}" ${e.key === nState.rg ? 'selected' : ''}>${esc(e.rg)}</option>`).join('');
+  const t = data.topology[nState.rg];
+  $('nSvg').disabled = !t || (!t.vnets.length && !t.internet.length && !t.paas.length);
+  if ($('nSvg').disabled) { $('nMap').innerHTML = '<p class="muted" style="padding:12px">Nothing network-related in this resource group.</p>'; $('nInfo').innerHTML = ''; return; }
+
+  nNodes = [];
+  const base = [], links = [], chips = [], pos = new Map(); // pos: lowercased id -> chip box
+  const chip = (node, x, y, w, label) => {
+    const i = nNodes.push(node) - 1;
+    if (!pos.has(String(node.id).toLowerCase())) pos.set(String(node.id).toLowerCase(), { x, y, w });
+    chips.push(`<g class="chip ${node.exposure || 'grey'} ${nState.sel === i ? 'sel' : ''}" data-i="${i}" tabindex="0" role="button" aria-label="${esc(node.name)}, ${esc(EXPOSURE[node.exposure] || '')}">` +
+      `<title>${esc(node.name)}: ${esc(node.why || '')}</title><rect x="${x}" y="${y}" width="${w}" height="${NM.chipH}" rx="5"/><text x="${x + 8}" y="${y + 17}">${esc(fit(label, w - 14))}</text></g>`);
+  };
+  base.push(`<text class="col-t" x="${NM.inet.x}" y="22">Internet (public IPs)</text><text class="col-t" x="${NM.vnet.x}" y="22">VNets and subnets</text><text class="col-t" x="${NM.paas.x}" y="22">PaaS outside VNets</text>`);
+
+  // Middle column: VNets, their subnets, and what sits in each subnet.
+  let y = NM.top;
+  if (!t.vnets.length) base.push(`<text class="mut" x="${NM.vnet.x}" y="${y + 16}">No VNet in this resource group.</text>`), y += 30;
+  for (const v of t.vnets) {
+    const x = NM.vnet.x, w = NM.vnet.w, top = y, box = base.push('') - 1;
+    base.push(`<text x="${x + 12}" y="${y + 21}" font-weight="600">${esc(fit(v.name, 360))}</text><text class="mut" x="${x + w - 12}" y="${y + 21}" text-anchor="end">${esc(fit(v.prefixes, 220))}</text>`);
+    y += 32;
+    for (const s of v.subnets) {
+      const sx = x + 12, sw = w - 24, cols = 3, cw = (sw - 16 - (cols - 1) * 8) / cols, rows = Math.ceil(s.items.length / cols);
+      const h = 26 + (rows ? rows * (NM.chipH + NM.gap) + 2 : 0);
+      const risky = s.noNsg || s.nsg?.open.length;
+      const why = s.noNsg ? 'no NSG on this subnet' : s.nsg ? (s.nsg.open.length ? s.nsg.open.join('; ') : `NSG ${s.nsg.name}, no rule open to any source`) : 'no NSG needed for this subnet type';
+      const si = nNodes.push({ ...s, kind:'subnet', exposure: risky ? 'amber' : 'grey', why }) - 1;
+      const nameW = Math.min(s.name.length, 32) * 7 + 16;
+      base.push(`<g class="chip-sub" data-i="${si}" style="cursor:pointer"><title>${esc(s.name)}: ${esc(why)}</title><rect class="sub ${s.noNsg ? 'nonsg' : ''}" x="${sx}" y="${y}" width="${sw}" height="${h}" rx="6"/>` +
+        `<text x="${sx + 10}" y="${y + 17}" font-weight="600">${esc(fit(s.name, 220))}</text>` +
+        `<text class="mut" x="${sx + 10 + nameW}" y="${y + 17}">${esc(fit(s.prefix + (s.delegation ? ', ' + s.delegation : ''), sw - nameW - 230))}</text>` +
+        `<text class="${risky ? 'bad-t' : 'mut'}" x="${sx + sw - 10}" y="${y + 17}" text-anchor="end">${esc(s.nsg ? fit('NSG ' + s.nsg.name, 150) + (s.nsg.open.length ? ', open to any source' : '') : s.noNsg ? 'no NSG' : '')}</text></g>`);
+      s.items.forEach((it, k) => chip(it, sx + 8 + (k % cols) * (cw + 8), y + 26 + Math.floor(k / cols) * (NM.chipH + NM.gap), cw, it.label));
+      y += h + 6;
+    }
+    if (v.peerings.length) {
+      base.push(`<text class="mut" x="${x + 12}" y="${y + 14}">${esc(fit('Peered with ' + v.peerings.map(p => `${p.name} (${p.state}${p.external ? ', outside this group' : ''})`).join(', '), w - 24))}</text>`);
+      y += 22;
+    }
+    y += 6;
+    base[box] = `<rect class="vnet" x="${x}" y="${top}" width="${w}" height="${y - top}" rx="8"/>`;
+    y += 14;
+  }
+
+  // Left column: public IPs, placed next to what they reach when possible.
+  let iy = NM.top;
+  const inet = t.internet.map(p => ({ p, ty: pos.get(String(p.target || '').toLowerCase())?.y ?? Infinity })).sort((a, b) => a.ty - b.ty);
+  for (const { p, ty } of inet) {
+    const cy = Math.max(iy, Number.isFinite(ty) ? ty : iy);
+    chip(p, NM.inet.x, cy, NM.inet.w, `${p.name}${p.ip ? '  ' + p.ip : ''}`);
+    const to = pos.get(String(p.target || '').toLowerCase());
+    if (to) links.push(`<path class="link ${p.exposure}" d="${curve(NM.inet.x + NM.inet.w, cy + 13, to.x, to.y + 13)}"><title>${esc(p.why)}</title></path>`);
+    iy = cy + NM.chipH + 10;
+  }
+  if (!t.internet.length) base.push(`<text class="mut" x="${NM.inet.x}" y="${NM.top + 16}">No public IP.</text>`);
+
+  // Right column: PaaS endpoints, placed next to their private endpoints when possible.
+  let py = NM.top;
+  const peOf = id => nNodes.filter(n => n.kind === 'pe' && n.target === String(id).toLowerCase());
+  const paas = t.paas.map(p => ({ p, ty: Math.min(...peOf(p.id).map(n => pos.get(String(n.id).toLowerCase()).y), Infinity) })).sort((a, b) => a.ty - b.ty);
+  for (const { p, ty } of paas) {
+    const cy = Math.max(py, Number.isFinite(ty) ? ty : py);
+    chip(p, NM.paas.x, cy, NM.paas.w, `${p.name} (${p.kind === 'appenv' ? 'apps' : p.kind})`);
+    for (const n of peOf(p.id)) { const from = pos.get(String(n.id).toLowerCase());
+      links.push(`<path class="link pe" d="${curve(from.x + from.w, from.y + 13, NM.paas.x, cy + 13)}"><title>${esc(n.why)}</title></path>`); }
+    py = cy + NM.chipH + 10;
+  }
+  if (!t.paas.length) base.push(`<text class="mut" x="${NM.paas.x}" y="${NM.top + 16}">Nothing outside the VNets.</text>`);
+
+  const H = Math.max(y, iy, py) + 12;
+  $('nMap').innerHTML = `<svg class="nm" viewBox="0 0 ${NM.W} ${H}" width="${NM.W}" height="${H}" role="img" aria-label="Network map of ${esc(data.envs.find(e => e.key === nState.rg).rg)}">` +
+    base.join('') + links.join('') + chips.join('') + '</svg>';
+  renderNetInfo();
+}
+function renderNetInfo() {
+  const n = nNodes[nState.sel];
+  if (!n) { $('nInfo').innerHTML = '<p class="muted">Click a box for details. Lines: public IP to what it reaches; dashed, private endpoint to its target.</p>'; return; }
+  const list = (title, xs) => xs.length ? `<h4>${title}</h4><ul>${xs.map(x => `<li>${x}</li>`).join('')}</ul>` : '';
+  $('nInfo').innerHTML = `<h4>${esc(n.name)} <span class="muted">${esc(KIND_LABEL[n.kind] || n.kind)}</span> <span class="badge ${n.exposure === 'red' ? 'fail' : n.exposure === 'amber' ? 'review' : 'na'}">${esc(EXPOSURE[n.exposure] || '')}</span></h4>` +
+    `<div>${esc(n.why || '')}</div>` +
+    (String(n.id).toLowerCase().startsWith('/subscriptions/') ? `<div><a href="${esc(portal(n.id))}" target="_blank" rel="noopener">Open in Azure portal</a></div>` : '') +
+    list('Apps', (n.apps || []).map(a => `<a href="${esc(portal(a.id))}" target="_blank" rel="noopener">${esc(a.name)}</a> <span class="muted">${esc(a.role)}, ${a.public ? 'public ingress' : 'not public'}</span>`)) +
+    list('Inbound rules open to any source', (n.nsg?.open || []).map(esc));
+}
+$('nMap').onclick = e => { const g = e.target.closest('[data-i]'); if (!g) return; nState.sel = +g.dataset.i; renderNetwork(); };
+$('nMap').onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-i]')) { e.preventDefault(); e.target.closest('[data-i]').dispatchEvent(new MouseEvent('click', { bubbles:true })); } };
+$('nRg').onchange = e => { nState.rg = e.target.value; nState.sel = null; renderNetwork(); };
+// Standalone SVG: the page's theme colours are copied onto each element, since the file has no stylesheet.
+$('nSvg').onclick = () => {
+  const svg = $('nMap').querySelector('svg'); if (!svg) return;
+  const copy = svg.cloneNode(true), src = [svg, ...svg.querySelectorAll('*')], dst = [copy, ...copy.querySelectorAll('*')];
+  src.forEach((el, i) => { const cs = getComputedStyle(el);
+    for (const p of ['fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity', 'font-family', 'font-size', 'font-weight']) dst[i].style.setProperty(p, cs.getPropertyValue(p)); });
+  copy.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  copy.removeAttribute('class'); copy.style.removeProperty('min-width');
+  copy.insertAdjacentHTML('afterbegin', `<rect width="100%" height="100%" fill="${getComputedStyle(document.body).backgroundColor}"/>`);
+  downloadBlob(new Blob([new XMLSerializer().serializeToString(copy)], { type:'image/svg+xml' }), `${fileStem()}-network-${nState.rg.replace(/[^a-z0-9-]+/gi, '-')}.svg`);
+};
+
 // ---------- note box: one popover for comments and risk acceptances ----------
 // o: { title, text, placeholder, when, required, saveLabel, delLabel, save(text), del(), done() }
 let pop = null;
@@ -789,7 +1013,7 @@ function renderAudit() {
     const cmtHit = terms.length && cmt && terms.some(g => termRe(g).test(cmt)) ? '<div class="muted">match in the comment</div>' : '';
     html += `<tr data-c="${esc(c.id)}"><td>${sev}${h(c.question)}${cmtBtn(cmt)}${note}${cmtHit}</td>${envs.map(e => {
       const r = c.results[e], key = c.id + '|' + e;
-      return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status === 'accepted' ? 'risk accepted' : r.status}</span>${h(r.answer)}` +
+      return `<td class="cell ${aState.open.has(key) ? 'open' : ''}" data-k="${esc(key)}"><span class="badge ${r.status}">${r.status === 'accepted' ? 'risk accepted' : r.status}</span>${diffTag.has(key) ? `<span class="chg ${diffTag.get(key)}" title="since last audit">${diffTag.get(key)}</span>` : ''}${h(r.answer)}` +
         (inItems(r) && !terms.every(g => termRe(g).test([g0, c.question, r.answer].join(' '))) ? '<div class="muted">match in the resource list</div>' : '') + '</td>';
     }).join('')}</tr>`;
     for (const e of envs) {

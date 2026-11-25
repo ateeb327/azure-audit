@@ -1153,4 +1153,7 @@ function defenderRows(findings, envs) {
     });
 }
 
-module.exports = { TYPES, runChecks, defenderRows, severityOf };
+// Exposure rules shared with the network map (topology.js), so the map and the audit never disagree.
+const helpers = { lower, last, ports, sources, openInboundRules, networkClosed, approvedPe, appRole, subnetPath, NO_NSG_OK };
+
+module.exports = { TYPES, runChecks, defenderRows, severityOf, helpers };
