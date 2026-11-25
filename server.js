@@ -7,7 +7,9 @@
 //     plus GETs: Azure Monitor metrics - whether resources were used at all
 //                database settings  - auditing, encryption, diagnostic settings, Postgres parameters
 //                resource lists     - when each resource in the selected groups was created (risk acceptances)
-//     Every GET path is built from a resource id that came from Resource Graph, never from the browser.
+//                locks              - which resource groups are locked against deletion
+//     Every GET path is built from a resource id that came from Resource Graph, or from a resource group
+//     name that was matched against Azure's own list first. Never from raw browser input.
 //   - Every KQL string is a constant in Q below. Browser input never enters KQL.
 //     The subscription id goes into the request's `subscriptions` scope field,
 //     resource group names are only used to filter rows in memory.
@@ -25,7 +27,7 @@ const { exec } = require('child_process');
 const { TYPES, runChecks, defenderRows } = require('./checks');
 const { SUSPECT_TYPES, findSuspects } = require('./suspects');
 const { USAGE_RULES, judge, idInfo } = require('./usage');
-const { PG_SETTINGS, STORAGE_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows } = require('./dbsettings');
+const { PG_SETTINGS, STORAGE_METRICS, PG_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows } = require('./dbsettings');
 
 const PORT = Number(process.env.PORT) || 4173;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
@@ -39,7 +41,7 @@ const Q = {
   rgs: `resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' | project name`,
   rgCounts: `resources | summarize n = count() by resourceGroup`,
   // Resources the checks need, with full properties. The type list lives in checks.js.
-  net: `resources | where type in~ (${TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, identity, properties`,
+  net: `resources | where type in~ (${TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, kind, sku, identity, properties`,
   // Extra types for the "suspected" tab. The type list lives in suspects.js.
   extra: `resources | where type in~ (${SUSPECT_TYPES.map((t) => `'${t}'`).join(', ')}) | project id, name, type, resourceGroup, location, sku, managedBy, properties`,
   // Defender for Cloud: one row per assessed resource per recommendation.
@@ -287,6 +289,8 @@ const fetchUsage = (sub, refresh) =>
 const SQL_API = 'api-version=2021-11-01';
 const DIAG_API = 'api-version=2021-05-01-preview';
 const PG_API = 'api-version=2022-12-01';
+const LOCK_API = 'api-version=2020-05-01';
+const BLOB_API = 'api-version=2023-01-01';
 const DB_PARALLEL = 4; // resources at a time; each resource runs its own few calls in parallel
 
 // GET one Azure resource path. path = a Resource Graph id plus a fixed suffix.
@@ -317,6 +321,9 @@ const fetchDbSettings = (sub, rgs, refresh) =>
     const serverAudit = new Map(await pool(servers, DB_PARALLEL, async (id) => [lower(id), await safely(armGet(`${id}/auditingSettings/default?${SQL_API}`))]));
     const diag = (id) => safely(armGet(`${id}/providers/Microsoft.Insights/diagnosticSettings?${DIAG_API}`));
     const metrics = (id, names) => safely(metricsOf(id, names));
+    // Locks: one GET per resource group (names checked against Azure's list in pickRgs).
+    const locks = Object.fromEntries(await pool(rgs, DB_PARALLEL, async (rg) =>
+      [lower(rg), await safely(armGet(`/subscriptions/${sub}/resourceGroups/${rg}/providers/Microsoft.Authorization/locks?${LOCK_API}`))]));
     const [sqlFacts, pgFacts, stFacts] = await Promise.all([
       pool(sqlDbs, DB_PARALLEL, async (r) => {
         const [dbAudit, tde, d, m] = await Promise.all([
@@ -327,12 +334,16 @@ const fetchDbSettings = (sub, rgs, refresh) =>
         return { r, serverAudit: serverAudit.get(lower(r.id.split('/databases/')[0])), dbAudit, tde, diag: d, metrics: m };
       }),
       pool(here(data.net, 'microsoft.dbforpostgresql/flexibleservers'), DB_PARALLEL, async (r) => {
-        const [d, ...values] = await Promise.all([diag(r.id), ...PG_SETTINGS.map((name) => safely(armGet(`${r.id}/configurations/${name}?${PG_API}`)))]);
-        return { r, diag: d, config: Object.fromEntries(PG_SETTINGS.map((name, i) => [name, values[i]])) };
+        const [d, m, ...values] = await Promise.all([diag(r.id), metrics(r.id, PG_METRICS),
+          ...PG_SETTINGS.map((name) => safely(armGet(`${r.id}/configurations/${name}?${PG_API}`)))]);
+        return { r, diag: d, metrics: m, config: Object.fromEntries(PG_SETTINGS.map((name, i) => [name, values[i]])) };
       }),
-      pool(here(data.net, 'microsoft.storage/storageaccounts'), DB_PARALLEL, async (r) => ({ r, metrics: await metrics(r.id, STORAGE_METRICS) })),
+      pool(here(data.net, 'microsoft.storage/storageaccounts'), DB_PARALLEL, async (r) => {
+        const [m, blob] = await Promise.all([metrics(r.id, STORAGE_METRICS), safely(armGet(`${r.id}/blobServices/default?${BLOB_API}`))]);
+        return { r, metrics: m, blob };
+      }),
     ]);
-    return { sqlDbs: sqlFacts, pgs: pgFacts, storages: stFacts, fetchedAt: new Date().toISOString() };
+    return { sqlDbs: sqlFacts, pgs: pgFacts, storages: stFacts, locks, sub, fetchedAt: new Date().toISOString() };
   }, refresh, COST_TTL);
 
 // ---- Creation time of every resource in the selected groups ----

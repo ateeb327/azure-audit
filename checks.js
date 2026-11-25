@@ -1,5 +1,6 @@
 // Check catalog. One entry per question in the audit sheet.
-// Blocks covered: Networks / Connectivity, Databases, Storage Accounts, Compute, AuthN and AuthZ, Key Vault.
+// Blocks covered: Networks / Connectivity, Databases, Storage Accounts, Compute, AuthN and AuthZ, Key Vault,
+// Container Registry, AKS, AI (Foundry / Cognitive Services), App Service (web and function apps).
 // Also: role assignments (who holds which role where) and container app sizing.
 // Questions that need APIs other than Resource Graph (auditing, encryption, diagnostic settings,
 // database sizing, unused storage) live in dbsettings.js.
@@ -31,6 +32,12 @@ const TYPES = [
   'microsoft.app/managedenvironments',
   'microsoft.compute/virtualmachines',
   'microsoft.keyvault/vaults',
+  'microsoft.containerregistry/registries',
+  'microsoft.cognitiveservices/accounts',
+  'microsoft.containerservice/managedclusters',
+  'microsoft.web/sites',
+  'microsoft.cdn/profiles',
+  'microsoft.network/frontdoorwebapplicationfirewallpolicies',
 ];
 
 const lower = (s) => String(s || '').toLowerCase();
@@ -175,6 +182,15 @@ const CHECKS = [
       }
       if (!items.length) return res('pass', 'No peerings.');
       return res('review', `${n(items.length, 'peering')}, ${badCount(items)} to another subscription. Confirm each is intended.`, items);
+    },
+  },
+  {
+    id: 'vnet-naming', ...NET, resource: 'VNet',
+    question: 'VNet Naming convention is correct?',
+    run(c) {
+      if (!c.vnets.length) return res('na', 'No VNets.');
+      return res('review', `${n(c.vnets.length, 'VNet')}. Judge the names.`,
+        c.vnets.map((v) => ({ name: v.name, id: v.id, bad: false, detail: (v.properties?.addressSpace?.addressPrefixes || []).join(', ') || 'no address space' })));
     },
   },
   {
@@ -446,6 +462,36 @@ const CHECKS = [
                    : res('pass', 'Entra-only auth on every database server.', items);
     },
   },
+  {
+    id: 'sql-tls', parameter: 'Security', category: 'Data Protection & Encryption', resource: 'SQL',
+    question: 'Minimum TLS 1.2 on SQL servers?',
+    run(c) {
+      if (!c.sqls.length) return res('na', 'No SQL servers.');
+      const items = c.sqls.map((s) => {
+        const v = s.properties?.minimalTlsVersion; // '1.0' | '1.1' | '1.2' | '1.3' | 'None' (= any version)
+        return { name: s.name, id: s.id, bad: !(Number(v) >= 1.2), detail: `minimum TLS ${v || 'not set (any version)'}` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} SQL servers accept TLS below 1.2.`, items)
+                 : res('pass', 'Every SQL server requires TLS 1.2 or higher.', items);
+    },
+  },
+  {
+    id: 'pg-ha', parameter: 'Security', category: 'Databases', resource: 'Postgres',
+    question: 'Zone-redundant HA + backups (Prod)',
+    // Needed for prod only, so never a fail: the user decides per environment.
+    run(c) {
+      if (!c.pgs.length) return res('na', 'No Postgres servers.');
+      const items = c.pgs.map((s) => {
+        const p = s.properties || {}, ha = p.highAvailability?.mode || 'Disabled', geo = p.backup?.geoRedundantBackup === 'Enabled';
+        return { name: s.name, id: s.id, bad: ha === 'Disabled' || !geo,
+          detail: `high availability ${ha}, backups ${geo ? 'geo-redundant' : 'in one region only'}, kept ${p.backup?.backupRetentionDays ?? '?'} days` };
+      });
+      const bad = badCount(items);
+      return bad ? res('review', `${bad} of ${items.length} Postgres servers lack high availability or geo-redundant backups. Required for prod only.`, items)
+                 : res('pass', 'Every Postgres server has high availability and geo-redundant backups.', items);
+    },
+  },
 
   // ---------- Storage ----------
   {
@@ -489,6 +535,41 @@ const CHECKS = [
       const bad = badCount(items);
       return bad ? res('fail', `${bad} of ${items.length} storage accounts open to all networks.`, items)
                  : res('pass', 'Every storage account denies by default or has public access off.', items);
+    },
+  },
+  {
+    id: 'storage-blob-public', parameter: 'Security', category: 'Network Exposure & Segmentation', resource: 'Storage account',
+    question: 'Storage account public access should be disallowed',
+    // Anonymous (no login) read access to blobs. "Not set" is allowed on older accounts: review, not fail.
+    run(c) {
+      if (!c.storages.length) return res('na', 'No storage accounts.');
+      let unset = 0;
+      const items = c.storages.map((s) => {
+        const v = s.properties?.allowBlobPublicAccess;
+        if (v == null) unset++;
+        return { name: s.name, id: s.id, bad: v === true,
+          detail: v === true ? 'anonymous blob access allowed' : v === false ? 'anonymous blob access off' : 'not set (older accounts treat this as allowed)' };
+      });
+      const bad = badCount(items);
+      if (bad) return res('fail', `${bad} of ${items.length} storage accounts allow anonymous blob access.`, items);
+      return unset ? res('review', `${unset} of ${items.length} storage accounts have the setting unset. Set it to off.`, items)
+                   : res('pass', 'Anonymous blob access off on every storage account.', items);
+    },
+  },
+  {
+    id: 'storage-tls', parameter: 'Security', category: 'Data Protection & Encryption', resource: 'Storage account',
+    question: 'Minimum TLS 1.2 on storage accounts?',
+    run(c) {
+      if (!c.storages.length) return res('na', 'No storage accounts.');
+      const items = c.storages.map((s) => {
+        const p = s.properties || {}, tls = p.minimumTlsVersion || 'TLS1_0'; // unset = TLS 1.0
+        const okTls = ['TLS1_2', 'TLS1_3'].includes(tls), https = p.supportsHttpsTrafficOnly !== false;
+        return { name: s.name, id: s.id, bad: !okTls || !https,
+          detail: `minimum ${tls.replace('TLS', 'TLS ').replace('_', '.')}, ${https ? 'HTTPS only' : 'plain HTTP allowed'}` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} storage accounts accept TLS below 1.2 or plain HTTP.`, items)
+                 : res('pass', 'Every storage account requires TLS 1.2 or higher over HTTPS.', items);
     },
   },
 
@@ -561,6 +642,26 @@ const CHECKS = [
       const bad = badCount(items);
       return bad ? res('fail', `${bad} of ${items.length} container apps hold a broad role or a subscription-wide role.`, items)
                  : res('review', 'No app identity holds a broad or subscription-wide role. Confirm each role is needed.', items);
+    },
+  },
+
+  {
+    id: 'ca-zone', parameter: 'Security', category: 'Compute', resource: 'Container Apps',
+    question: 'Zone-redundant Container Apps env + replicas (Prod)',
+    // Needed for prod only, so never a fail: the user decides per environment.
+    run(c) {
+      if (!c.appEnvs.length && !c.apps.length) return res('na', 'No container app environments.');
+      const items = [
+        ...c.appEnvs.map((e) => ({ name: e.name, id: e.id, bad: e.properties?.zoneRedundant !== true,
+          detail: `environment: ${e.properties?.zoneRedundant ? 'zone redundant' : 'one zone'}` })),
+        ...c.apps.map((a) => {
+          const min = a.properties?.template?.scale?.minReplicas ?? 0;
+          return { name: a.name, id: a.id, bad: min < 2, detail: `app: minimum ${n(min, 'replica')}` };
+        }),
+      ];
+      const bad = badCount(items);
+      return bad ? res('review', `${bad} of ${items.length} environments or apps are not zone redundant or run fewer than 2 replicas. Required for prod only.`, items)
+                 : res('pass', 'Environments zone redundant, every app runs at least 2 replicas.', items);
     },
   },
 
@@ -762,6 +863,141 @@ const CHECKS = [
     },
   },
 
+  // ---------- Container registry ----------
+  {
+    id: 'acr-network', parameter: 'Security', category: 'Network Exposure & Segmentation', resource: 'Container Registry',
+    question: 'Container registries should not allow unrestricted network access',
+    run(c) {
+      if (!c.acrs.length) return res('na', 'No container registries.');
+      const items = c.acrs.map((r) => {
+        const p = r.properties || {}, open = p.publicNetworkAccess !== 'Disabled' && p.networkRuleSet?.defaultAction !== 'Deny';
+        return { name: r.name, id: r.id, bad: open,
+          detail: `${r.sku?.name || '?'} SKU, public access ${p.publicNetworkAccess || 'not set'}, firewall default ${p.networkRuleSet?.defaultAction || 'none'}, ${n(approvedPe(p), 'approved private endpoint')}` };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} container registries open to all networks.`, items)
+                 : res('pass', 'Every container registry denies by default or has public access off.', items);
+    },
+  },
+  {
+    id: 'acr-admin', parameter: 'Security', category: 'Network Exposure & Segmentation', resource: 'Container Registry',
+    question: 'Admin account disabled on container registry?',
+    run(c) {
+      if (!c.acrs.length) return res('na', 'No container registries.');
+      const items = c.acrs.map((r) => ({ name: r.name, id: r.id, bad: r.properties?.adminUserEnabled === true,
+        detail: r.properties?.adminUserEnabled ? 'admin user on (shared username and password)' : 'admin user off' }));
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} container registries have the admin user on.`, items)
+                 : res('pass', 'Admin user off on every container registry.', items);
+    },
+  },
+
+  // ---------- AKS ----------
+  {
+    id: 'aks-api', parameter: 'Security', category: 'Network Exposure & Segmentation', resource: 'AKS',
+    question: 'Kubernetes API server should be configured with restricted access',
+    run(c) {
+      if (!c.aks.length) return res('na', 'No AKS clusters.');
+      const items = c.aks.map((k) => {
+        const a = k.properties?.apiServerAccessProfile || {}, ranges = a.authorizedIPRanges || [];
+        return { name: k.name, id: k.id, bad: !a.enablePrivateCluster && !ranges.length,
+          detail: a.enablePrivateCluster ? 'private cluster' : ranges.length ? `public, limited to ${n(ranges.length, 'IP range')}` : 'public, open to any IP' };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} AKS API servers reachable from any IP.`, items)
+                 : res('pass', 'Every AKS API server is private or limited to known IP ranges.', items);
+    },
+  },
+
+  // ---------- AI (Foundry, OpenAI, other Cognitive Services) ----------
+  {
+    id: 'ai-local-auth', parameter: 'Security', category: 'Identity & Authentication', resource: 'AI / Foundry (Cognitive)',
+    question: 'Microsoft Foundry resources should have key access disabled (disable local authentication)',
+    run(c) {
+      if (!c.ais.length) return res('na', 'No AI or Cognitive Services accounts.');
+      const items = c.ais.map((a) => ({ name: a.name, id: a.id, bad: a.properties?.disableLocalAuth !== true,
+        detail: `${a.kind || '?'}: ${a.properties?.disableLocalAuth ? 'keys off, Entra ID only' : 'API keys accepted'}, public access ${a.properties?.publicNetworkAccess || 'not set'}` }));
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} AI accounts still accept API keys.`, items)
+                 : res('pass', 'Key access off on every AI account.', items);
+    },
+  },
+
+  // ---------- App Service (web apps, function apps) ----------
+  {
+    id: 'web-https', parameter: 'Security', category: 'Data Protection & Encryption', resource: 'Function App / Web App',
+    question: 'Function App should only be accessible over HTTPS',
+    run(c) {
+      if (!c.sites.length) return res('na', 'No function or web apps.');
+      const items = c.sites.map((s) => ({ name: s.name, id: s.id, bad: s.properties?.httpsOnly !== true,
+        detail: `${s.kind || 'app'}: ${s.properties?.httpsOnly ? 'HTTPS only' : 'plain HTTP accepted'}` }));
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} apps accept plain HTTP.`, items)
+                 : res('pass', 'Every function and web app is HTTPS only.', items);
+    },
+  },
+
+  // ---------- Edge: Front Door, DDoS ----------
+  {
+    id: 'fd-waf', parameter: 'Security', category: 'Edge / Front Door', resource: 'WAF',
+    question: 'Managed WAF enabled on prod frontend endpoints',
+    // A Front Door is protected when a WAF policy linked to it is switched on, blocks (Prevention mode),
+    // and uses at least one Microsoft-managed rule set. Detection mode only logs attacks.
+    // Not checked on a real Front Door yet (none in the subscriptions tried): built from Azure's documented fields.
+    run(c) {
+      if (!c.frontDoors.length) return res('na', 'No Front Door.');
+      const items = c.frontDoors.map((fd) => {
+        const prefix = lower(fd.id) + '/securitypolicies/';
+        const linked = c.all.wafs.filter((w) => (w.properties?.securityPolicyLinks || []).some((l) => lower(l.id).startsWith(prefix)));
+        const good = linked.filter((w) => {
+          const s = w.properties?.policySettings || {};
+          return s.enabledState === 'Enabled' && s.mode === 'Prevention' && (w.properties?.managedRules?.managedRuleSets || []).length > 0;
+        });
+        return { name: fd.name, id: fd.id, bad: !good.length,
+          detail: !linked.length ? 'no WAF policy linked' : linked.map((w) => {
+            const s = w.properties?.policySettings || {};
+            return `WAF ${w.name}: ${s.enabledState || '?'}, ${s.mode || '?'} mode, ${n((w.properties?.managedRules?.managedRuleSets || []).length, 'managed rule set')}`;
+          }).join('; ') };
+      });
+      const bad = badCount(items);
+      return bad ? res('fail', `${bad} of ${items.length} Front Doors have no enabled, blocking, managed WAF.`, items)
+                 : res('pass', 'Every Front Door has a managed WAF in Prevention mode.', items);
+    },
+  },
+  {
+    id: 'vnet-ddos', parameter: 'Security', category: 'Edge / Front Door', resource: 'DDoS protection',
+    question: 'DDoS protection for frontend endpoints',
+    // DDoS Network Protection is a paid plan (about USD 2,900 a month), so missing it is never a fail.
+    // Front Door absorbs network-level attacks at the edge for traffic that goes through it.
+    run(c) {
+      if (!c.vnets.length && !c.frontDoors.length) return res('na', 'No VNets or Front Doors.');
+      const items = [
+        ...c.vnets.map((v) => ({ name: v.name, id: v.id, bad: v.properties?.enableDdosProtection !== true,
+          detail: v.properties?.enableDdosProtection ? 'DDoS Network Protection plan on' : 'basic platform protection only' })),
+        ...c.frontDoors.map((fd) => ({ name: fd.name, id: fd.id, bad: false, detail: 'Front Door: network-level DDoS absorbed at the edge' })),
+      ];
+      const bad = badCount(items);
+      return bad ? res('review', `${bad} of ${c.vnets.length} VNets have no DDoS plan${c.frontDoors.length ? `; ${n(c.frontDoors.length, 'Front Door')} in front` : ''}. Decide if public endpoints need one.`, items)
+                 : res('pass', 'Every VNet has a DDoS Network Protection plan.', items);
+    },
+  },
+  {
+    id: 'kv-purge', parameter: 'Security', category: 'Data protection', resource: 'Deletion protection (Prod)',
+    question: 'Key Vault purge protection enabled? (Prod)',
+    // Needed for prod only, so never a fail. Without it, a deleted vault can be wiped before the retention ends.
+    run(c) {
+      if (!c.kvs.length) return res('na', 'No key vaults.');
+      const items = c.kvs.map((k) => {
+        const p = k.properties || {};
+        return { name: k.name, id: k.id, bad: p.enablePurgeProtection !== true,
+          detail: `soft delete ${p.enableSoftDelete === false ? 'off' : `on, ${p.softDeleteRetentionInDays ?? 90} days`}, purge protection ${p.enablePurgeProtection ? 'on' : 'off'}` };
+      });
+      const bad = badCount(items);
+      return bad ? res('review', `${bad} of ${items.length} key vaults have no purge protection. Required for prod only.`, items)
+                 : res('pass', 'Purge protection on for every key vault.', items);
+    },
+  },
+
   // ---------- Optimizations ----------
   sizeCheck('ca-size-frontend', 'All Frontend Apps using the Optimized resources?', ['frontend']),
   sizeCheck('ca-size-backend', 'All Backend Apps using Optimized resource ?', ['backend', 'unclassified']),
@@ -775,11 +1011,13 @@ const CHECKS = [
 // Checks not listed only report facts and get 'None'.
 const CHECK_SEVERITY = {
   High: ['nsg-rules', 'db-public', 'db-private', 'db-entra', 'storage-network', 'vm-ports', 'ca-backend-private', 'ca-env-secrets', 'kv-firewall', 'ca-tls',
-    'ca-identity-roles', 'iam-least-privilege', 'db-encryption'],
+    'ca-identity-roles', 'iam-least-privilege', 'db-encryption',
+    'acr-network', 'acr-admin', 'storage-blob-public', 'ai-local-auth', 'aks-api', 'web-https', 'fd-waf'],
   Medium: ['storage-identity', 'storage-pe', 'ca-identity', 'kv-rbac', 'nsg-scope', 'nsg-flow-logs', 'pe-network-policies',
-    'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints', 'db-audit'],
+    'vnet-peering', 'vnet-peering-unintended', 'pe-count', 'subnet-private', 'service-endpoints', 'db-audit',
+    'storage-tls', 'sql-tls', 'ca-zone', 'pg-ha', 'kv-purge', 'rg-lock', 'storage-soft-delete'],
   Low: ['subnet-unused', 'nsg-duplicate', 'nat-unused', 'pip-unused', 'subnet-naming', 'pe-subnet', 'iam-unused',
-    'storage-unused', 'pg-query-insights'],
+    'storage-unused', 'pg-query-insights', 'vnet-naming', 'vnet-ddos'],
 };
 const severityOf = (id) => Object.keys(CHECK_SEVERITY).find((s) => CHECK_SEVERITY[s].includes(id)) || 'None';
 
@@ -796,6 +1034,8 @@ function runChecks(rows, envs, extra = {}) {
     nics: byId('microsoft.network/networkinterfaces'),
     nsgs: byId('microsoft.network/networksecuritygroups'),
     appEnvs: byId('microsoft.app/managedenvironments'),
+    // WAF policies of the whole subscription: a policy may sit in another resource group than its Front Door.
+    wafs: ofType('microsoft.network/frontdoorwebapplicationfirewallpolicies'),
     subnets: new Map(ofType('microsoft.network/virtualnetworks').flatMap((v) => (v.properties?.subnets || []).map((s) => [lower(s.id), s]))),
   };
   // Role assignments. Scopes are lowercased once, so they can be compared with lowercased ids.
@@ -831,6 +1071,13 @@ function runChecks(rows, envs, extra = {}) {
       apps: here('microsoft.app/containerapps'),
       vms: here('microsoft.compute/virtualmachines'),
       kvs: here('microsoft.keyvault/vaults'),
+      acrs: here('microsoft.containerregistry/registries'),
+      ais: here('microsoft.cognitiveservices/accounts'),
+      aks: here('microsoft.containerservice/managedclusters'),
+      sites: here('microsoft.web/sites'),
+      appEnvs: here('microsoft.app/managedenvironments'),
+      // Front Door (Standard / Premium) lives under the CDN provider; plain CDN profiles are left out.
+      frontDoors: here('microsoft.cdn/profiles').filter((p) => /azurefrontdoor/i.test(p.sku?.name || '')),
       rgId: lower(`/subscriptions/${extra.sub || ''}/resourcegroups/${env.rg}`),
       all,
       flowTargets,

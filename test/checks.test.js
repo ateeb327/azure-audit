@@ -18,6 +18,9 @@ const idOf = (type, name) => `${rgScope}/providers/${type}/${name}`;
 const row = (type, name, properties = {}, extra = {}) =>
   ({ id: idOf(type, name), name, type: type.toLowerCase(), resourceGroup: RG, properties, ...extra });
 
+// What fetchDbSettings (server.js) hands to runDbChecks when the resource group is empty and has no locks.
+const emptyFacts = () => ({ sqlDbs: [], pgs: [], storages: [], locks: { [RG]: { value: [] } }, sub: SUB });
+
 const tested = new Set();
 // Result of one check for the 'dev' environment.
 function run(id, rows, extra = {}) {
@@ -28,7 +31,7 @@ function run(id, rows, extra = {}) {
 }
 function runDb(id, facts) {
   tested.add(id);
-  const check = runDbChecks({ sqlDbs: [], pgs: [], storages: [], ...facts }, envs).find((c) => c.id === id);
+  const check = runDbChecks({ ...emptyFacts(), ...facts }, envs).find((c) => c.id === id);
   assert.ok(check, `no db check with id ${id}`);
   return check.results.dev;
 }
@@ -191,6 +194,122 @@ test('iam-least-privilege: broad role on another resource group does not count',
   assert.equal(r.status, 'pass');
 });
 
+// ---------- Container registry, AKS, AI, App Service, TLS, prod resilience ----------
+const ACR = 'Microsoft.ContainerRegistry/registries';
+test('acr-network: public with no firewall fails, firewall deny passes', () => {
+  assert.equal(run('acr-network', [row(ACR, 'acr1', { publicNetworkAccess: 'Enabled' })]).status, 'fail');
+  assert.equal(run('acr-network', [row(ACR, 'acr1', { publicNetworkAccess: 'Enabled', networkRuleSet: { defaultAction: 'Deny' } })]).status, 'pass');
+});
+test('acr-admin: admin user on fails, off passes', () => {
+  assert.equal(run('acr-admin', [row(ACR, 'acr1', { adminUserEnabled: true })]).status, 'fail');
+  assert.equal(run('acr-admin', [row(ACR, 'acr1', { adminUserEnabled: false })]).status, 'pass');
+});
+
+test('storage-blob-public: allowed fails, unset is review, off passes', () => {
+  assert.equal(run('storage-blob-public', [row(ST, 'st1', { allowBlobPublicAccess: true })]).status, 'fail');
+  assert.equal(run('storage-blob-public', [row(ST, 'st1', {})]).status, 'review');
+  assert.equal(run('storage-blob-public', [row(ST, 'st1', { allowBlobPublicAccess: false })]).status, 'pass');
+});
+test('storage-tls: TLS 1.0, unset, or plain HTTP fails; TLS 1.2 over HTTPS passes', () => {
+  assert.equal(run('storage-tls', [row(ST, 'st1', { minimumTlsVersion: 'TLS1_0' })]).status, 'fail');
+  assert.equal(run('storage-tls', [row(ST, 'st1', {})]).status, 'fail');
+  assert.equal(run('storage-tls', [row(ST, 'st1', { minimumTlsVersion: 'TLS1_2', supportsHttpsTrafficOnly: false })]).status, 'fail');
+  assert.equal(run('storage-tls', [row(ST, 'st1', { minimumTlsVersion: 'TLS1_2', supportsHttpsTrafficOnly: true })]).status, 'pass');
+});
+test('sql-tls: 1.0, None or unset fails; 1.2 passes', () => {
+  for (const v of ['1.0', 'None', undefined]) assert.equal(run('sql-tls', [row(SQL, 'sql1', { minimalTlsVersion: v })]).status, 'fail', String(v));
+  assert.equal(run('sql-tls', [row(SQL, 'sql1', { minimalTlsVersion: '1.2' })]).status, 'pass');
+});
+
+const AKS = 'Microsoft.ContainerService/managedClusters';
+test('aks-api: public API with no IP ranges fails; private or ranged passes', () => {
+  assert.equal(run('aks-api', [row(AKS, 'aks1', {})]).status, 'fail');
+  assert.equal(run('aks-api', [row(AKS, 'aks1', { apiServerAccessProfile: { authorizedIPRanges: ['203.0.113.0/24'] } })]).status, 'pass');
+  assert.equal(run('aks-api', [row(AKS, 'aks1', { apiServerAccessProfile: { enablePrivateCluster: true } })]).status, 'pass');
+});
+
+const AI = 'Microsoft.CognitiveServices/accounts';
+test('ai-local-auth: keys accepted (false or unset) fails, disabled passes', () => {
+  assert.equal(run('ai-local-auth', [row(AI, 'oai1', { disableLocalAuth: false }, { kind: 'OpenAI' })]).status, 'fail');
+  assert.equal(run('ai-local-auth', [row(AI, 'ais1', {}, { kind: 'AIServices' })]).status, 'fail');
+  assert.equal(run('ai-local-auth', [row(AI, 'oai1', { disableLocalAuth: true }, { kind: 'OpenAI' })]).status, 'pass');
+});
+
+const SITE = 'Microsoft.Web/sites';
+test('web-https: function or web app accepting HTTP fails, HTTPS only passes', () => {
+  assert.equal(run('web-https', [row(SITE, 'fn1', { httpsOnly: false }, { kind: 'functionapp,linux' })]).status, 'fail');
+  assert.equal(run('web-https', [row(SITE, 'web1', {}, { kind: 'app' })]).status, 'fail');
+  assert.equal(run('web-https', [row(SITE, 'fn1', { httpsOnly: true }, { kind: 'functionapp,linux' })]).status, 'pass');
+});
+
+test('ca-zone and pg-ha: missing resilience is review (prod-only need), never fail', () => {
+  assert.equal(run('ca-zone', [appEnv({ zoneRedundant: false }), app('web-front', { template: { scale: { minReplicas: 1 } } })]).status, 'review');
+  assert.equal(run('ca-zone', [appEnv({ zoneRedundant: true }), app('web-front', { template: { scale: { minReplicas: 2 } } })]).status, 'pass');
+  assert.equal(run('pg-ha', [row(PG, 'pg1', { highAvailability: { mode: 'Disabled' }, backup: { geoRedundantBackup: 'Disabled' } })]).status, 'review');
+  assert.equal(run('pg-ha', [row(PG, 'pg1', { highAvailability: { mode: 'ZoneRedundant' }, backup: { geoRedundantBackup: 'Enabled' } })]).status, 'pass');
+});
+
+// ---------- Front Door WAF, DDoS, Key Vault purge protection ----------
+const FD = 'Microsoft.Cdn/profiles';
+const WAF = 'Microsoft.Network/frontDoorWebApplicationFirewallPolicies';
+const frontDoor = () => row(FD, 'fd1', {}, { sku: { name: 'Premium_AzureFrontDoor' } });
+const waf = (settings, ruleSets = 1) => row(WAF, 'waf1', {
+  policySettings: { enabledState: 'Enabled', mode: 'Prevention', ...settings },
+  managedRules: { managedRuleSets: Array(ruleSets).fill({ ruleSetType: 'Microsoft_DefaultRuleSet' }) },
+  securityPolicyLinks: [{ id: idOf(FD, 'fd1') + '/securityPolicies/sp1' }] });
+
+test('fd-waf: Front Door with no WAF, detection mode, or no managed rules fails', () => {
+  assert.equal(run('fd-waf', [frontDoor()]).status, 'fail');
+  assert.equal(run('fd-waf', [frontDoor(), waf({ mode: 'Detection' })]).status, 'fail');
+  assert.equal(run('fd-waf', [frontDoor(), waf({}, 0)]).status, 'fail');
+  assert.equal(run('fd-waf', [frontDoor(), waf({ enabledState: 'Disabled' })]).status, 'fail');
+});
+test('fd-waf: enabled managed WAF in prevention mode passes; plain CDN profile is not a Front Door', () => {
+  assert.equal(run('fd-waf', [frontDoor(), waf({})]).status, 'pass');
+  assert.equal(run('fd-waf', [row(FD, 'cdn1', {}, { sku: { name: 'Standard_Microsoft' } })]).status, 'na');
+});
+
+const VNET = 'Microsoft.Network/virtualNetworks';
+test('vnet-ddos: no plan is review, never fail; plan on passes', () => {
+  assert.equal(run('vnet-ddos', [row(VNET, 'v1', { enableDdosProtection: false })]).status, 'review');
+  assert.equal(run('vnet-ddos', [row(VNET, 'v1', { enableDdosProtection: true })]).status, 'pass');
+});
+test('kv-purge: no purge protection is review; on passes', () => {
+  assert.equal(run('kv-purge', [row(KV, 'kv1', { enableSoftDelete: true })]).status, 'review');
+  assert.equal(run('kv-purge', [row(KV, 'kv1', { enablePurgeProtection: true })]).status, 'pass');
+});
+
+// ---------- Deletion protection and Postgres sizing (dbsettings.js) ----------
+const lock = (scope, level = 'CanNotDelete') => ({ id: `${scope}/providers/Microsoft.Authorization/locks/lock1`, name: 'lock1', properties: { level } });
+
+test('rg-lock: lock on the group passes; only resource-level locks or none is review', () => {
+  assert.equal(runDb('rg-lock', { locks: { [RG]: { value: [lock(rgScope)] } } }).status, 'pass');
+  assert.equal(runDb('rg-lock', { locks: { [RG]: { value: [lock(idOf(ST, 'st1'))] } } }).status, 'review');
+  assert.equal(runDb('rg-lock', {}).status, 'review');
+});
+test('rg-lock: unreadable locks give error, not review or pass', () => {
+  assert.equal(runDb('rg-lock', { locks: { [RG]: { error: 'HTTP 403' } } }).status, 'error');
+});
+
+const stFacts = (blob, kind = 'StorageV2') => ({ r: row(ST, 'st1', {}, { kind }), metrics: {}, blob });
+const retention = (on) => ({ enabled: on, days: 7 });
+test('storage-soft-delete: both on passes, one off is review, unreadable is error', () => {
+  const both = { properties: { deleteRetentionPolicy: retention(true), containerDeleteRetentionPolicy: retention(true) } };
+  const blobOnly = { properties: { deleteRetentionPolicy: retention(true) } };
+  assert.equal(runDb('storage-soft-delete', { storages: [stFacts(both)] }).status, 'pass');
+  assert.equal(runDb('storage-soft-delete', { storages: [stFacts(blobOnly)] }).status, 'review');
+  assert.equal(runDb('storage-soft-delete', { storages: [stFacts({ error: 'HTTP 403' })] }).status, 'error');
+  assert.equal(runDb('storage-soft-delete', { storages: [stFacts({ error: 'HTTP 404' }, 'FileStorage')] }).status, 'pass');
+});
+
+test('pg-reduce: always review with CPU figures, error item when metrics fail', () => {
+  const pg = (metrics) => ({ r: row(PG, 'pg1', { storage: { storageSizeGB: 32 } }, { sku: { tier: 'Burstable', name: 'Standard_B1ms' } }), metrics });
+  const r = runDb('pg-reduce', { pgs: [pg({ cpu_percent: { max: 12, avg: 3 }, storage_percent: { max: 40, avg: 30 } })] });
+  assert.equal(r.status, 'review');
+  assert.match(r.answer, /1 never above 20% CPU/);
+  assert.equal(runDb('pg-reduce', { pgs: [pg({ error: 'HTTP 403' })] }).items[0].error, true);
+});
+
 // ---------- Database settings (dbsettings.js) ----------
 const sqlDb = (extra) => ({ r: { id: `${idOf(SQL, 'srv1')}/databases/db1`, name: 'db1', resourceGroup: RG, sku: { tier: 'GeneralPurpose' } }, ...extra });
 const pgFacts = (config, extra = {}) => ({ r: row(PG, 'pg1'), diag: { value: [] },
@@ -235,18 +354,18 @@ test('db-audit: Postgres needs pgaudit logging and a diagnostic setting', () => 
 
 // ---------- Guards ----------
 test('every check answers an empty environment without crashing', () => {
-  const all = [...runChecks([], envs, { sub: SUB, roles: [] }), ...runDbChecks({ sqlDbs: [], pgs: [], storages: [] }, envs)];
+  const all = [...runChecks([], envs, { sub: SUB, roles: [] }), ...runDbChecks(emptyFacts(), envs)];
   for (const c of all) assert.notEqual(c.results.dev.status, 'error', `${c.id}: ${c.results.dev.answer}`);
 });
 
 // Comments in the page are filed under the check id, so two checks sharing an id would share a comment.
 test('every check id is unique', () => {
-  const ids = [...runChecks([], envs, { sub: SUB }), ...runDbChecks({ sqlDbs: [], pgs: [], storages: [] }, envs)].map((c) => c.id);
+  const ids = [...runChecks([], envs, { sub: SUB }), ...runDbChecks(emptyFacts(), envs)].map((c) => c.id);
   assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
 });
 
 test('every High-severity check has a test in this file', () => {
-  const high = [...runChecks([], envs, { sub: SUB }), ...runDbChecks({ sqlDbs: [], pgs: [], storages: [] }, envs)]
+  const high = [...runChecks([], envs, { sub: SUB }), ...runDbChecks(emptyFacts(), envs)]
     .filter((c) => c.severity === 'High').map((c) => c.id);
   assert.deepEqual(high.filter((id) => !tested.has(id)), []);
 });

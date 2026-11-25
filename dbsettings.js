@@ -5,6 +5,8 @@
 //   Security      · Storage Accounts · Blob Storage   : No Unncessary storage Account exists ?
 //   Optimizations · Databases        · SQL            : How much can we reduce ? / Optimized Specs ?
 //   Optimizations · Databases        · Postgres       : Query performance insights enabled?
+//   Optimizations · Databases        · Postgres       : How much can we reduce ?
+//   Security      · Data protection  · Deletion protection (Prod) : resource group lock, blob soft delete
 // Not answered: SQL "Query performance insights enabled?" - Query Store has no Azure (ARM) API,
 // it can only be read by connecting to the database.
 //
@@ -13,8 +15,10 @@
 //
 // Facts, per resource, for the selected resource groups. Any fact can be { error } instead:
 //   sqlDbs:   { r, serverAudit, dbAudit, tde, diag, metrics }   r = the database's Resource Graph row
-//   pgs:      { r, diag, config: { [parameter name]: configuration } }
-//   storages: { r, metrics }
+//   pgs:      { r, diag, metrics, config: { [parameter name]: configuration } }
+//   storages: { r, metrics, blob }   blob = the account's blobServices/default settings
+//   locks:    { [lowercased resource group name]: Azure's locks list for that group }
+//   sub:      subscription id
 // diag = Azure's diagnosticSettings list. metrics = { name: { total, max, avg } } over 30 days.
 //
 // Result format and statuses: same as checks.js.
@@ -38,6 +42,7 @@ const pgValue = (p, name) => (failed(p.config[name]) ? null : String(p.config[na
 const isDtu = (db) => /^(basic|standard|premium)$/i.test(db.sku?.tier || '');
 const sqlMetrics = (db) => [isDtu(db) ? 'dtu_consumption_percent' : 'cpu_percent', 'storage_percent'];
 const STORAGE_METRICS = ['Transactions'];
+const PG_METRICS = ['cpu_percent', 'storage_percent'];
 
 // Diagnostic settings that send at least one log category somewhere.
 function diagText(diag) {
@@ -63,6 +68,7 @@ function byLevel(items, words) {
 
 const DB = { parameter: 'Security', category: 'Databases', resource: 'Postgres / SQL' };
 const OPT_SQL = { parameter: 'Optimizations', category: 'Databases', resource: 'SQL' };
+const PROTECT = { parameter: 'Security', category: 'Data protection', resource: 'Deletion protection (Prod)' };
 
 const DB_CHECKS = [
   {
@@ -193,6 +199,22 @@ const DB_CHECKS = [
     },
   },
   {
+    id: 'pg-reduce', parameter: 'Optimizations', category: 'Databases', resource: 'Postgres',
+    question: 'Check Postgres DB resource for each DB. How much can we reduce ?',
+    run(c) {
+      if (!c.pgs.length) return res('na', 'No Postgres servers.');
+      let quiet = 0;
+      const items = c.pgs.map((p) => {
+        if (failed(p.metrics)) return errItem(p.r, p.metrics);
+        const sku = p.r.sku || {}, cpu = p.metrics.cpu_percent, st = p.metrics.storage_percent;
+        if (cpu && cpu.max < 20) quiet++;
+        return { name: p.r.name, id: p.r.id, bad: false,
+          detail: `${sku.tier || '?'} ${sku.name || '?'}, ${p.r.properties?.storage?.storageSizeGB ?? '?'} GB storage; CPU peak ${pct(cpu && cpu.max)}, average ${pct(cpu && cpu.avg)}; storage used peak ${pct(st && st.max)}` };
+      });
+      return res('review', `${n(items.length, 'Postgres server')}, ${quiet} never above 20% CPU in 30 days. Judge the sizes.`, items);
+    },
+  },
+  {
     id: 'pg-query-insights', parameter: 'Optimizations', category: 'Databases', resource: 'Postgres',
     question: 'Query performance insights enabled?',
     // Query performance insight needs Query Store (pg_qs) on; wait sampling adds wait statistics.
@@ -210,6 +232,45 @@ const DB_CHECKS = [
                  : res('pass', `Query Store on for all ${items.length} Postgres servers.`, items);
     },
   },
+
+  // ---------- Deletion protection. Needed for prod only, so never a fail: the user decides per environment. ----------
+  {
+    id: 'rg-lock', ...PROTECT,
+    question: 'Resource group locked against deletion? (Prod)',
+    // A lock on the group covers everything in it. Locks on single resources are listed, but do not count.
+    run(c) {
+      if (failed(c.locks)) return res('error', 'Could not read locks: ' + ((c.locks && c.locks.error) || 'no answer'));
+      const onGroup = (l) => lower(l.id).startsWith(c.rgId + '/providers/microsoft.authorization/locks/');
+      const locks = c.locks.value || [];
+      const group = locks.filter(onGroup), others = locks.filter((l) => !onGroup(l));
+      const items = [
+        { name: c.rg, id: c.rgId, bad: !group.length,
+          detail: group.length ? group.map((l) => `${l.properties?.level} lock "${l.name}"`).join(', ') : 'no lock on the resource group' },
+        ...others.map((l) => ({ name: lower(l.id).split('/providers/microsoft.authorization/locks/')[0].split('/').pop(), id: l.id.split(/\/providers\/Microsoft\.Authorization\/locks\//i)[0], bad: false,
+          detail: `${l.properties?.level} lock "${l.name}" on this resource only` })),
+      ];
+      return group.length ? res('pass', `Resource group locked (${group.map((l) => l.properties?.level).join(', ')}).`, items)
+                          : res('review', `No lock on the resource group${others.length ? `, ${n(others.length, 'lock')} on single resources` : ''}. Required for prod only.`, items);
+    },
+  },
+  {
+    id: 'storage-soft-delete', ...PROTECT,
+    question: 'Blob and container soft delete enabled? (Prod)',
+    run(c) {
+      if (!c.storages.length) return res('na', 'No storage accounts.');
+      const items = c.storages.map((s) => {
+        if (/^filestorage$/i.test(s.r.kind || '')) return { name: s.r.name, id: s.r.id, bad: false, detail: 'file storage account, no blobs' };
+        if (failed(s.blob)) return errItem(s.r, s.blob);
+        const p = s.blob.properties || {}, b = p.deleteRetentionPolicy || {}, k = p.containerDeleteRetentionPolicy || {};
+        const days = (x) => (x.enabled ? `on, ${x.days} days` : 'off');
+        return { name: s.r.name, id: s.r.id, bad: !b.enabled || !k.enabled, detail: `blob soft delete ${days(b)}, container soft delete ${days(k)}` };
+      });
+      const ok = items.filter((i) => !i.error), bad = ok.filter((i) => i.bad).length;
+      if (!ok.length) return res('error', 'Could not read the blob settings.', items);
+      return bad ? res('review', `${bad} of ${items.length} storage accounts lack blob or container soft delete. Required for prod only.`, items)
+                 : res('pass', 'Blob and container soft delete on for every storage account.', items);
+    },
+  },
 ];
 
 const meta = ({ run, ...m }) => ({ ...m, severity: severityOf(m.id) });
@@ -219,7 +280,8 @@ function runDbChecks(facts, envs) {
   const ctx = {};
   for (const env of envs) {
     const here = (list) => list.filter((f) => lower(f.r.resourceGroup) === lower(env.rg));
-    ctx[env.key] = { sqlDbs: here(facts.sqlDbs), pgs: here(facts.pgs), storages: here(facts.storages) };
+    ctx[env.key] = { sqlDbs: here(facts.sqlDbs), pgs: here(facts.pgs), storages: here(facts.storages),
+      rg: env.rg, rgId: lower(`/subscriptions/${facts.sub}/resourcegroups/${env.rg}`), locks: (facts.locks || {})[lower(env.rg)] };
   }
   return DB_CHECKS.map((check) => {
     const results = {};
@@ -247,4 +309,4 @@ function placeRows(checks, rows) {
   return out;
 }
 
-module.exports = { PG_SETTINGS, STORAGE_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows };
+module.exports = { PG_SETTINGS, STORAGE_METRICS, PG_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows };
