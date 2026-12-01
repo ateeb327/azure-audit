@@ -1195,7 +1195,13 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('dlMenu
 // "Suspected" = nothing attached or switched off. Attached-but-idle is not detected.
 const sState = { f:'all', sel:false };
 const BILLS = { yes:['bad', 'bills'], maybe:['warn', 'may bill'], no:['info', 'free'] };
-const csvQ = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+// Text starting with = + - @ Tab or CR is shown as text, not run as a formula, when the CSV is opened
+// in a spreadsheet: a leading ' is added. Numbers are left alone (a negative number stays a number).
+const csvQ = v => {
+  let s = String(v ?? '');
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+};
 
 function suspectRows() {
   const wanted = new Set(data.envs.map(e => e.rg.toLowerCase()));

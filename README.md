@@ -72,6 +72,8 @@ The tool is meant to be  read-only by construction, not by promise.
 - **Next-page links are only followed back to `management.azure.com`**, so the token is never sent elsewhere.
 - **Local only.** The server binds to `127.0.0.1`, rejects any other `Host` header (DNS rebinding),
   and answers only `GET`.
+- **CSV is formula-safe.** Text cells starting with `= + - @` are prefixed with `'`, so a crafted Azure name
+  cannot run as a spreadsheet formula.
 - **No secrets on disk.** The token comes from `az account get-access-token` and lives in memory.
   Secret *values* are never read: the secrets checks look at names only.
 
