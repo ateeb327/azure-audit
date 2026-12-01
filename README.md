@@ -44,6 +44,21 @@ Open <http://localhost:4173>, pick a subscription, tick the resource groups (one
 - **Fetch fresh** ignores the cache.
 - There is nothing to install: no `npm install`, no `node_modules`.
 
+### Try the demo (no Azure account needed)
+
+The `demo/dummy-data` branch serves a fake subscription, "Contoso Retail (demo)", so you can see every feature without `az login` or any live data.
+
+```powershell
+git switch demo/dummy-data
+$env:DEMO='1'; node server.js
+```
+
+1. Open <http://localhost:4173>. A **Demo data** badge shows in the header.
+2. Pick **Contoso Retail (demo)**, select the three `rg-retail-*` groups, and press **Run audit**.
+3. Press **Fetch fresh** once: the demo data moves one step (an open SSH rule fixed, a stray public IP added), so **Since last audit** shows Fixed, Better and New changes.
+
+All demo data lives in `demo/fixture.js`: invented names, zero GUIDs and documentation-only IPs (203.0.113.x). Nothing is read from Azure. Restart the server to reset it.
+
 ### Azure permissions
 
 Your `az login` identity needs read access to the subscription:

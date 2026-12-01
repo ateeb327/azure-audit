@@ -204,6 +204,7 @@
 <body>
 <header>
   <h1>Azure Audit</h1>
+  <span id="demoBadge" class="env" hidden title="Fake data from demo/fixture.js. Nothing is read from Azure.">Demo data</span>
   <select id="sub" aria-label="Subscription"><option value="">loading subscriptions…</option></select>
   <div class="scope">
     <button id="scopeBtn" aria-haspopup="true" aria-expanded="false" aria-controls="pick" disabled></button>
@@ -1377,6 +1378,8 @@ $('cRows').onclick = e => {
 $('cClear').onclick = () => { cState.type = null; renderCompare(); };
 $('cQ').oninput = e => { cState.q = e.target.value; renderCompare(); };
 
+// Server started with DEMO=1: show a badge so a recording never passes for live data.
+api('/api/mode').then(m => { $('demoBadge').hidden = !m.demo; }).catch(() => {});
 init();
 </script>
 </body>

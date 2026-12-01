@@ -31,6 +31,9 @@ const { buildTopology } = require('./topology');
 const { PG_SETTINGS, STORAGE_METRICS, PG_METRICS, sqlMetrics, runDbChecks, pendingRows, placeRows } = require('./dbsettings');
 
 const PORT = Number(process.env.PORT) || 4173;
+// DEMO=1: serve the fake subscription in demo/fixture.js instead of Azure (for recordings). No az login needed.
+const DEMO = process.env.DEMO === '1';
+const demo = DEMO ? require('./demo/fixture') : null;
 const TTL = 5 * 60 * 1000; // how long fetched data is reused
 const MAX_RGS = 100; // limit for a hand-picked list (keeps the URL short). "all=1" has no limit.
 
@@ -415,6 +418,7 @@ async function pickRgs(sub, params) {
 
 async function audit(params) {
   const t0 = Date.now();
+  if (DEMO && params.has('refresh')) demo.advance(); // "Fetch fresh" moves the demo data one step, for "Since last audit"
   const sub = await validSub(params.get('sub'));
   const rgs = await pickRgs(sub, params);
 
@@ -443,6 +447,7 @@ async function audit(params) {
 }
 
 const routes = {
+  '/api/mode': () => ({ demo: DEMO }),
   '/api/subscriptions': (p) => listSubs(p.has('refresh')),
   '/api/rgs': async (p) => listRgs(await validSub(p.get('sub')), p.has('refresh')),
   '/api/audit': audit,
@@ -485,7 +490,17 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Demo mode: every Azure call is answered from demo/fixture.js. Nothing leaves the machine.
+if (DEMO) {
+  getToken = async () => 'demo';
+  arg = async (query, subscriptions) => demo.query(Object.keys(Q).find((k) => Q[k] === query), subscriptions);
+  costBy = async (sub, dimension) => demo.cost(sub, dimension);
+  metricsOf = async (id) => demo.metrics(id);
+  armGet = async (path) => demo.get(path);
+  armList = async (path) => demo.list(path);
+}
+
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`listening http://localhost:${PORT}`);
+  console.log(`listening http://localhost:${PORT}${DEMO ? '  (DEMO DATA, no Azure calls)' : ''}`);
   listSubs().catch((e) => console.error(e.message)); // warm token + subscription list
 });
