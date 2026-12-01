@@ -24,7 +24,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
-const { TYPES, runChecks, defenderRows } = require('./checks');
+const { TYPES, runChecks, defenderRows, orderByBlock } = require('./checks');
 const { SUSPECT_TYPES, findSuspects } = require('./suspects');
 const { USAGE_RULES, judge, idInfo } = require('./usage');
 const { buildTopology } = require('./topology');
@@ -429,7 +429,8 @@ async function audit(params) {
     envs,
     // Database settings rows come as "loading" placeholders; the page fills them from /api/dbsettings.
     checks: [
-      ...placeRows(runChecks(data.net, envs, { sub, roles: data.roles, allIds: data.all.map((r) => lower(r.id)) }), pendingRows(envs)),
+      // Blocks kept together (one category = one merged block in Excel); Defender rows stay last.
+      ...orderByBlock(placeRows(runChecks(data.net, envs, { sub, roles: data.roles, allIds: data.all.map((r) => lower(r.id)) }), pendingRows(envs))),
       ...defenderRows(data.defender, envs),
     ],
     suspects: findSuspects([...data.net, ...data.extra]), // whole subscription

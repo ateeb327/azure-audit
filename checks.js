@@ -1153,7 +1153,17 @@ function defenderRows(findings, envs) {
     });
 }
 
+// Keeps every block together: a stable sort by first appearance of parameter, then category, then resource.
+// The Excel export merges only consecutive rows, so a category split in two would show up twice.
+// Order inside a block stays as written in CHECKS. Tested in test/checks.test.js.
+function orderByBlock(rows) {
+  const rank = new Map(), key = (...parts) => parts.join('\u0000');
+  for (const r of rows) for (const k of [key(r.parameter), key(r.parameter, r.category), key(r.parameter, r.category, r.resource)]) if (!rank.has(k)) rank.set(k, rank.size);
+  const at = (r, n) => rank.get(key(...[r.parameter, r.category, r.resource].slice(0, n)));
+  return rows.map((r, i) => ({ r, i })).sort((a, b) => at(a.r, 1) - at(b.r, 1) || at(a.r, 2) - at(b.r, 2) || at(a.r, 3) - at(b.r, 3) || a.i - b.i).map((x) => x.r);
+}
+
 // Exposure rules shared with the network map (topology.js), so the map and the audit never disagree.
 const helpers = { lower, last, ports, sources, openInboundRules, networkClosed, approvedPe, appRole, subnetPath, NO_NSG_OK };
 
-module.exports = { TYPES, runChecks, defenderRows, severityOf, helpers };
+module.exports = { TYPES, runChecks, defenderRows, severityOf, orderByBlock, helpers };

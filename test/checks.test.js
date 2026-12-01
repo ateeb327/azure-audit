@@ -7,8 +7,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { runChecks } = require('../checks');
-const { runDbChecks } = require('../dbsettings');
+const { runChecks, orderByBlock } = require('../checks');
+const { runDbChecks, placeRows, pendingRows } = require('../dbsettings');
 
 const SUB = '00000000-0000-0000-0000-000000000000';
 const RG = 'rg-test';
@@ -356,6 +356,15 @@ test('db-audit: Postgres needs pgaudit logging and a diagnostic setting', () => 
 test('every check answers an empty environment without crashing', () => {
   const all = [...runChecks([], envs, { sub: SUB, roles: [] }), ...runDbChecks(emptyFacts(), envs)];
   for (const c of all) assert.notEqual(c.results.dev.status, 'error', `${c.id}: ${c.results.dev.answer}`);
+});
+
+// The Excel export merges consecutive rows of one category; a category split in two shows up twice.
+test('every category forms one block in the audit order (as server.js builds it)', () => {
+  const rows = orderByBlock(placeRows(runChecks([], envs, { sub: SUB }), pendingRows(envs)));
+  const runs = [];
+  for (const c of rows) { const k = c.parameter + ' / ' + c.category; if (runs[runs.length - 1] !== k) runs.push(k); }
+  assert.deepEqual(runs.filter((k, i) => runs.indexOf(k) !== i), []);
+  assert.equal(rows.length, runChecks([], envs, { sub: SUB }).length + pendingRows(envs).length); // nothing lost
 });
 
 // Comments in the page are filed under the check id, so two checks sharing an id would share a comment.
